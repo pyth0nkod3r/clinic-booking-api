@@ -26,6 +26,7 @@ from sample.booking_pure import (
     row_to_slot,
     sha256,
 )
+from sample.textguard_pure import control_char_in
 
 
 def test_iso_formats_utc_as_zulu_with_microseconds() -> None:
@@ -194,3 +195,35 @@ def test_api_error_carries_status_and_message() -> None:
     assert err.status == 409
     assert err.message == "slot already booked"
     assert isinstance(err, Exception)
+
+
+# ---- U5-FIX finding 5: the boundary detector is sampled too ----------------------
+#
+# control_char_in (api/textguard.py) decides which request strings the API refuses, and no
+# mutant of it had ever been judged: the sample extracted api/server.py only. These assertions
+# mirror what tests/test_control_chars.py depends on end-to-end - the whole C0 range plus DEL
+# refused, ordinary and non-ASCII text accepted - asserted on the detector itself, so a mutant
+# is killed without a database round-trip.
+
+
+def test_control_char_in_finds_every_c0_control_and_del() -> None:
+    for code in list(range(0x00, 0x20)) + [0x7F]:
+        assert control_char_in(f"a{chr(code)}b") == chr(code), hex(code)
+
+
+def test_control_char_in_accepts_the_text_the_booking_contract_needs() -> None:
+    for value in (
+        "",
+        "Ada Obi",
+        "ada@example.com",
+        "Kölle Adé",
+        "slot-2026-11-30",
+        "\u0080",
+        "\u2028",
+    ):
+        assert control_char_in(value) is None, repr(value)
+
+
+def test_control_char_in_reports_the_first_control_character_only() -> None:
+    assert control_char_in("\x01\x02") == "\x01"
+    assert control_char_in("a\x00b\x1fc") == "\x00"

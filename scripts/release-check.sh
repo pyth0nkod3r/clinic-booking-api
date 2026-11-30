@@ -46,14 +46,13 @@
 #     - Pass A "strict" covers every operation except POST /bookings and POST /reset with
 #       the full check set including status_code_conformance. No rate-limited operation is
 #       in this pass, so 429 cannot distort it.
-#     - Pass B covers POST /bookings alone, with --rate-limit auto so Schemathesis obeys
-#       every Retry-After it is given, and with status_code_conformance dropped for this
-#       one operation only. Reason: the app documents the 429 in code (shared error
-#       "limit_exceeded") but that documentation never reaches the generated OpenAPI
-#       (finding U4-2: components.responses is empty), so Schemathesis cannot tell a
-#       legitimate 429 from an undocumented 4xx. This is a single-operation, logged
-#       concession about our OpenAPI metadata - not a limiter change and not a general
-#       weakening of the check.
+#     - Pass B covers POST /bookings alone, with --rate-limit auto so Schemathesis obeys every
+#       Retry-After it is given, and with the FULL check set including status_code_conformance.
+#       The concession U4 needed is retired (CRITIC-U5 finding 2): U5 publishes 429 + Retry-After
+#       in components/responses (TooManyRequests) and documents it on POST /bookings, so a
+#       legitimate 429 is a documented status and conformance now proves the limiter instead of
+#       excusing it. Nothing about the limiter itself changed - rate-limit auto still honours
+#       every Retry-After, which is what keeps the pass inside its budget.
 #     - POST /reset is excluded from both passes: it truncates and re-seeds every table,
 #       destroying the state every other operation is being checked against. It is
 #       auth-guarded and covered by the repo suite.
@@ -61,12 +60,18 @@
 #
 # MUTATION SAMPLE: WHAT IS SAMPLED AND WHY
 #   Full-file mutation of api/server.py would mean roughly a thousand mutants, each one a
-#   pytest run against Postgres - hours on this phone. The sample is therefore eight pure,
-#   side-effect-free functions plus the ApiError they raise, extracted from api/server.py
-#   verbatim with ast.get_source_segment (byte-identical source, so a mutant means what it
-#   says): iso, row_to_booking, row_to_slot, sha256, constant_time_eq, clean_str,
-#   encode_cursor, decode_cursor. That set carries the security- and contract-relevant
-#   logic: key comparison, cursor encode/decode, input cleaning, response serialisation.
+#   pytest run against Postgres - hours on this phone. The sample is therefore pure,
+#   side-effect-free functions only, extracted verbatim with ast.get_source_segment
+#   (byte-identical source, so a mutant means what it says) into one sample module per
+#   source file, so every mutant is attributable to the file it came from:
+#     api/server.py    -> sample/booking_pure.py: iso, row_to_booking, row_to_slot, sha256,
+#                         constant_time_eq, clean_str, encode_cursor, decode_cursor, and the
+#                         ApiError they raise.
+#     api/textguard.py -> sample/textguard_pure.py: CONTROL_CHARS_RE and control_char_in, the
+#                         boundary detector behind every control-character rejection, which no
+#                         mutant had ever judged (CRITIC-U5 finding 5).
+#   That set carries the security- and contract-relevant logic: key comparison, cursor
+#   encode/decode, input cleaning, response serialisation, and the input boundary itself.
 #   The sample is run in a scratch tree (scripts/release-samples/) so the repo's source and
 #   tests are never mutated or collected. This sample generates 121 mutants; at roughly
 #   2.5 s per mutant on this phone that is about 5 minutes, which is why the phase has a
@@ -325,18 +330,18 @@ PY
         [ $RC_A -eq 0 ] || OVERALL=1
 
         if [ -z "$OPID_BOOKINGS" ]; then
-          R_CONTRACT="BLOCKED (could not resolve the POST /bookings operationId, so the 429 concession cannot be scoped to one operation); pass A exit $RC_A"
+          R_CONTRACT="BLOCKED (could not resolve the POST /bookings operationId, so pass B cannot be scoped to one operation); pass A exit $RC_A"
           OVERALL=1
         else
-          echo "pass B (POST /bookings only; 429 accepted by dropping status_code_conformance for this operation only):"
+          echo "pass B (POST /bookings only, full check set: 429 is documented, so status_code_conformance applies):"
           timeout $(( CONTRACT_BUDGET + 30 )) "$ST_BIN" "${ST_COMMON[@]}" \
             --max-examples 15 --max-failures 5 \
-            --checks not_a_server_error,content_type_conformance,response_schema_conformance \
+            --checks not_a_server_error,status_code_conformance,response_schema_conformance \
             --include-operation-id "$OPID_BOOKINGS" \
             --report-dir "$ST_REPORT/bookings" --report json
           RC_B=$?
           [ $RC_B -eq 0 ] || OVERALL=1
-          R_CONTRACT="pass A exit $RC_A, pass B exit $RC_B (POST /reset excluded: destroys state; POST /bookings: 429 concession, see header)"
+          R_CONTRACT="pass A exit $RC_A, pass B exit $RC_B (POST /reset excluded: destroys state; POST /bookings: full conformance, 429 documented)"
         fi
       fi
       cleanup
@@ -369,42 +374,77 @@ import pathlib
 import sys
 
 target = pathlib.Path(sys.argv[1])
-src = pathlib.Path("api/server.py").read_text()
-tree = ast.parse(src)
-NAMES = [
-    "iso",
-    "row_to_booking",
-    "row_to_slot",
-    "sha256",
-    "constant_time_eq",
-    "ApiError",
-    "clean_str",
-    "encode_cursor",
-    "decode_cursor",
+SOURCES = [
+    {
+        "source": "api/server.py",
+        "module": "booking_pure",
+        "names": [
+            "iso",
+            "row_to_booking",
+            "row_to_slot",
+            "sha256",
+            "constant_time_eq",
+            "ApiError",
+            "clean_str",
+            "encode_cursor",
+            "decode_cursor",
+        ],
+        "constants": [],
+        "imports": "import base64\nimport hashlib\nimport hmac\nimport json\nfrom datetime import UTC, datetime\nfrom typing import Any\n\nimport asyncpg\n",
+    },
+    {
+        "source": "api/textguard.py",
+        "module": "textguard_pure",
+        "names": ["control_char_in"],
+        "constants": ["CONTROL_CHARS_RE"],
+        "imports": "import re\n",
+    },
 ]
-chunks = [
-    ast.get_source_segment(src, node)
-    for node in tree.body
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in NAMES
-]
-missing = sorted(set(NAMES) - {c.split("\n", 1)[0].split("(")[0].replace("def ", "").replace("class ", "") for c in chunks})
-if missing:
-    raise SystemExit(f"sample extraction failed, not found in api/server.py: {missing}")
-header = (
-    '"""VERBATIM EXTRACT - generated by scripts/release-check.sh, do not edit.\n\n'
-    "Source: api/server.py, pulled with ast.get_source_segment so the mutated text is\n"
-    "byte-identical to the shipped code for these functions.\n\"\"\"\n"
-    "import base64\nimport hashlib\nimport hmac\nimport json\nfrom datetime import UTC, datetime\nfrom typing import Any\n\nimport asyncpg\n\n\n"
-)
-(target / "sample" / "booking_pure.py").write_text(header + "\n\n\n".join(chunks) + "\n")
+
+
+def extract(spec: dict) -> list[str]:
+    """Verbatim source segments of exactly the definitions this spec asks for."""
+    src = pathlib.Path(spec["source"]).read_text()
+    chunks, found = [], set()
+    for node in ast.parse(src).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name in spec["names"]:
+                found.add(node.name)
+                chunks.append(ast.get_source_segment(src, node))
+        elif (
+            isinstance(node, ast.Assign)
+            and node.targets
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id in spec["constants"]
+        ):
+            found.add(node.targets[0].id)
+            chunks.append(ast.get_source_segment(src, node))
+    missing = sorted((set(spec["names"]) | set(spec["constants"])) - found)
+    if missing:
+        raise SystemExit(f"sample extraction failed, not found in {spec['source']}: {missing}")
+    return chunks
+
+
+for spec in SOURCES:
+    chunks = extract(spec)
+    header = (
+        '"""VERBATIM EXTRACT - generated by scripts/release-check.sh, do not edit.\n\n'
+        "Source: {source}, pulled with ast.get_source_segment so the mutated text is\n"
+        "byte-identical to the shipped code for these definitions.\"\"\"\n".format(
+            source=spec["source"]
+        )
+        + spec["imports"]
+        + "\n\n\n"
+    )
+    (target / "sample" / (spec["module"] + ".py")).write_text(header + "\n\n\n".join(chunks) + "\n")
+    print("sample: %d defs extracted from %s -> sample.%s" % (len(chunks), spec["source"], spec["module"]))
 (target / "sample" / "__init__.py").write_text("")
-print(f"sample: {len(chunks)} defs extracted from api/server.py")
 PY
     cp scripts/release-samples/tests_booking_pure.py "$MUTDIR/tests/test_booking_pure.py"
     cp scripts/release-samples/mutmut-scratch-pyproject.toml "$MUTDIR/pyproject.toml"
     cp scripts/release-samples/sitecustomize.py "$MUTDIR/sitecustomize.py"
 
-    echo "sample: 8 pure functions + ApiError from api/server.py; harness scripts/release-samples/tests_booking_pure.py"
+    echo "sample: api/server.py pure functions + ApiError, api/textguard.py control_char_in (U5-FIX 5); harness scripts/release-samples/tests_booking_pure.py"
     T_MUT=$(date +%s)
     ( cd "$MUTDIR" && LD_PRELOAD="$SEM_SHIM" PYTHONPATH="$MUTDIR" timeout "$MUTATION_BUDGET" "$MUT_BIN" run --max-children "$MUT_CHILDREN" ) \
       > "$MUTDIR/mutmut-run.log" 2>&1

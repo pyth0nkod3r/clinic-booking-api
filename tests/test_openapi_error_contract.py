@@ -12,6 +12,8 @@ and state the contract independently of how api/ chooses to build it. 403 and 41
 deliberately absent: no route in this app can produce them.
 """
 
+import json
+from pathlib import Path
 from typing import Any
 
 from server import app
@@ -178,3 +180,107 @@ def test_every_component_is_used_and_every_reference_resolves() -> None:
     shared = set(document.get("components", {}).get("responses", {}))
     unused = shared - referenced_names
     assert not unused, f"error components no route references: {sorted(unused)}"
+
+
+# --- U5-FIX finding 1 (run 20261130-tdd-adoption): docs/openapi.json is generated, not
+# hand-maintained. docs/index.html renders this committed file while the app answers
+# /openapi.json with its own document; U5's review caught the committed copy drifted -
+# components/responses empty, no 401 on any operation, 422-era entries, refs with nothing
+# behind them. scripts/gen-openapi.py now writes the file from app.openapi() plus the
+# hand-authored layer in scripts/openapi-extensions.json, and these tests are the drift gate:
+# the file on disk must carry the same error contract as the app that serves it.
+
+DOCS_FILE = Path(__file__).resolve().parents[1] / "docs" / "openapi.json"
+
+# The body each success response documents, restated here so the gate is independent of the
+# generator that writes it (constitution section 4).
+EXPECTED_BODY_REFS: dict[tuple[str, str, str], str] = {
+    ("POST", "/bookings", "201"): "#/components/schemas/Booking",
+    ("GET", "/bookings/{booking_id}", "200"): "#/components/schemas/Booking",
+    ("DELETE", "/bookings/{booking_id}", "200"): "#/components/schemas/Booking",
+}
+
+
+def _docs_document() -> dict[str, Any]:
+    assert DOCS_FILE.is_file(), f"{DOCS_FILE} is missing"
+    return json.loads(DOCS_FILE.read_text(encoding="utf-8"))
+
+
+def _collect_refs(node: Any, found: list[str]) -> None:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "$ref" and isinstance(value, str):
+                found.append(value)
+            else:
+                _collect_refs(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            _collect_refs(value, found)
+
+
+def test_docs_file_publishes_the_same_error_components_as_the_app() -> None:
+    committed = _docs_document().get("components", {}).get("responses")
+    generated = _document().get("components", {}).get("responses")
+    assert generated is not None, "the app documents no components.responses to compare against"
+    assert committed == generated, (
+        "docs/openapi.json components.responses drifted from app.openapi(): "
+        f"{sorted(committed or {})} vs {sorted(generated)}"
+    )
+    assert set(committed or {}) == EXPECTED_COMPONENTS
+
+
+def test_docs_file_documents_exactly_the_statuses_the_app_documents() -> None:
+    document = _docs_document()
+    seen: set[tuple[str, str]] = set()
+    for method, path, operation in _operations(document):
+        seen.add((method, path))
+        expected = DOCUMENTED_RESPONSES[(method, path)]
+        documented = set(operation.get("responses", {}))
+        missing = expected - documented
+        stale = documented - expected
+        assert not missing and not stale, (
+            f"{method} {path} in docs/openapi.json documents {sorted(documented)}: "
+            f"missing {sorted(missing)}, no longer returned {sorted(stale)}"
+        )
+    assert seen == set(DOCUMENTED_RESPONSES), (
+        f"operations moved in docs/openapi.json: {sorted(seen)}"
+    )
+
+
+def test_every_reference_in_the_docs_file_resolves() -> None:
+    document = _docs_document()
+    refs: list[str] = []
+    _collect_refs(document, refs)
+    assert refs, "docs/openapi.json carries no reference at all"
+    unresolved = [ref for ref in refs if _resolve(document, ref) is None]
+    assert not unresolved, f"dangling references in docs/openapi.json: {sorted(set(unresolved))}"
+    validation_era = [ref for ref in refs if "HTTPValidationError" in ref]
+    assert not validation_era, (
+        f"FastAPI-era entries survived in docs/openapi.json: {validation_era}"
+    )
+
+
+def test_docs_file_keeps_the_hand_authored_security_and_body_examples() -> None:
+    """The generated document carries no request bodies, response schemas or security."""
+    document = _docs_document()
+    schemes = document.get("components", {}).get("securitySchemes", {})
+    assert "apiKey" in schemes, (
+        f"docs/openapi.json lost the hand-authored securityScheme: {schemes}"
+    )
+    assert schemes["apiKey"].get("name") == "X-API-Key"
+    assert schemes["apiKey"].get("in") == "header"
+    assert {"apiKey": []} in document.get("security", []), (
+        "docs/openapi.json no longer requires X-API-Key"
+    )
+    for (method, path, code), ref in EXPECTED_BODY_REFS.items():
+        operation = document.get("paths", {}).get(path, {}).get(method.lower())
+        assert isinstance(operation, dict), f"docs/openapi.json lost {method} {path}"
+        schema = _json_schema_of(operation.get("responses", {}).get(code))
+        assert isinstance(schema, dict) and schema.get("$ref") == ref, (
+            f"{method} {path} {code} does not document {ref}: {schema}"
+        )
+    page = _json_schema_of(document["paths"]["/bookings"]["get"]["responses"].get("200"))
+    items = (page or {}).get("properties", {}).get("bookings", {}).get("items", {})
+    assert items.get("$ref") == "#/components/schemas/Booking", (
+        f"GET /bookings 200 does not document a list of Booking: {page}"
+    )

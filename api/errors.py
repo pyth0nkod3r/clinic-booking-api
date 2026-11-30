@@ -187,6 +187,13 @@ class BookingAPI(FastAPI):
     document, with the result cached in self.openapi_schema exactly like FastAPI's own
     implementation. One app class, one generated document, no second source of truth.
 
+    U5-FIX finding 4: an override of openapi() has to re-declare the arguments FastAPI would have
+    passed. The first version declared five (title, version, description, routes, servers) and so
+    silently dropped openapi_version, openapi_tags, terms_of_service, contact and license_info -
+    attributes the app class owns. Every attribute FastAPI's own openapi() forwards is forwarded
+    now, so an app configured with a contact block, tags or a different OpenAPI version publishes
+    them instead of losing them to the override.
+
     Documentation only: nothing here changes how a request is answered.
     """
 
@@ -197,9 +204,18 @@ class BookingAPI(FastAPI):
         document = get_openapi(
             title=self.title,
             version=self.version,
+            openapi_version=self.openapi_version,
+            summary=self.summary,
             description=self.description,
+            terms_of_service=self.terms_of_service,
+            contact=self.contact,
+            license_info=self.license_info,
             routes=self.routes,
+            webhooks=self.webhooks.routes,
+            tags=self.openapi_tags,
             servers=self.servers,
+            separate_input_output_schemas=self.separate_input_output_schemas,
+            external_docs=self.openapi_external_docs,
         )
         components = document.setdefault("components", {})
         components["responses"] = {name: dict(spec) for name, spec in SHARED_RESPONSES.items()}

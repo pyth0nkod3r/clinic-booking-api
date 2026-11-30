@@ -216,3 +216,43 @@ async def test_legitimate_non_ascii_values_still_book(
     assert body["name"] == "Kölle Adé"
     assert body["email"] == "ada.obi@example.com"
     assert body["status"] == "confirmed"
+
+
+# ---- paging parameters (U5-FIX finding 3) --------------------------------------
+
+
+async def test_list_bookings_refuses_non_ascii_digit_limit_with_400(
+    api_client: httpx.AsyncClient, headers: dict[str, str]
+) -> None:
+    """The strict parse the exemption leaned on was not strict.
+
+    `isdigit()` is Unicode-aware, so the superscript two passes it and then raises ValueError
+    inside int(). Until the boundary rule covered `limit`, that ValueError reached the catch-all
+    handler, i.e. a paging parameter could produce a 500 - the defect class U4-1 retired, hiding on
+    a query parameter because the route reads the query by hand and the generated OpenAPI therefore
+    documents no `limit` parameter for a fuzzer to attack.
+    """
+    response = await call_api(
+        api_client,
+        "GET",
+        "/bookings",
+        headers=headers,
+        params={"email": "ada@example.com", "limit": "\u00b2"},
+    )
+    assert response.status_code == 400, f"{response.status_code} {response.text}"
+    assert response.json() == {"error": "limit must be an integer between 1 and 50"}
+
+
+async def test_list_bookings_refuses_control_character_in_cursor_with_400(
+    api_client: httpx.AsyncClient, headers: dict[str, str]
+) -> None:
+    """`cursor` is screened by the same rule as every other request string, not by luck."""
+    response = await call_api(
+        api_client,
+        "GET",
+        "/bookings",
+        headers=headers,
+        params={"email": "ada@example.com", "cursor": f"eyJ0{NUL}iIn0"},
+    )
+    assert response.status_code == 400, f"{response.status_code} {response.text}"
+    assert response.json() == refused("cursor")

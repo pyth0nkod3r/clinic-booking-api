@@ -399,10 +399,20 @@ async def list_bookings(request: Request):
     email = reject_control((request.query_params.get("email") or "").strip().lower(), "email")
     if not email:
         raise ApiError(400, "email is required")
+    # U5-FIX finding 3: the two paging parameters now travel through the same boundary rule as
+    # every other request string, so "one rule, not N rules" (CONSTITUTION section 7) holds here.
+    # The invariant the review asked to be named, named: `limit` never reaches a bind parameter as
+    # text - it becomes an int proven to be all ASCII digits inside 1..50 before it is bound as a
+    # number, and `cursor` never reaches SQL at all until decode_cursor has turned it into a
+    # (datetime, str) pair that is bound through $2/$3. `isdigit()` alone was NOT the strict parse
+    # it looked like: it is Unicode-aware, so "²" passed isdigit and then raised ValueError inside
+    # int(), which the catch-all handler turned into a 500 - the same defect class U4-1 removed, on
+    # a parameter no fuzzer was generating because the route reads the query by hand.
     limit_raw = request.query_params.get("limit")
     limit = 10
     if limit_raw is not None:
-        if not limit_raw.isdigit() or not (1 <= int(limit_raw) <= 50):
+        reject_control(limit_raw, "limit")
+        if not (limit_raw.isascii() and limit_raw.isdigit()) or not (1 <= int(limit_raw) <= 50):
             raise ApiError(400, "limit must be an integer between 1 and 50")
         limit = int(limit_raw)
 
@@ -410,6 +420,7 @@ async def list_bookings(request: Request):
     where = "email = $1"
     args: list[Any] = [email]
     if cursor is not None:
+        reject_control(cursor, "cursor")
         t, i = decode_cursor(cursor)
         args += [t, i]
         where += " AND (created_at, id) > ($2, $3)"
