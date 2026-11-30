@@ -7,14 +7,17 @@ dependencies = [
     "fastapi>=0.163",
     "uvicorn[standard]>=0.40",
     "asyncpg>=0.32",
-    "httpx>=0.29",
 ]
 
 [dependency-groups]
 # Gate 14 (build once, pin exactly): dev tooling pinned to the versions
 # resolved in uv.lock so the fast gate is reproducible byte-for-byte.
-# Runtime deps deliberately untouched (U1 scope).
+# U2a: httpx backs the test HTTP client (AsyncClient + ASGITransport over the
+# ASGI app). It is pinned to the last stable release that still exposes them -
+# httpx 1.0.dev6 (what `httpx>=0.29` resolved to) has no AsyncClient and no
+# ASGI transport. It was never imported by api/, so it moved out of runtime deps.
 dev = [
+    "httpx==0.28.1",
     "mypy==2.4.1",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
