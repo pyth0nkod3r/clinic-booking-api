@@ -2,7 +2,8 @@
 
 Levels covered:
   L1: POST /reset, GET /slots, POST /bookings, GET /bookings/{id}
-  L2: X-API-Key auth + input validation (trim, lowercase email, started slots)
+  L2: X-API-Key auth + input validation (trim, lowercase email, started slots, and no
+      ASCII control characters in any string - api/textguard.py is the boundary)
   L3: race-safe single booking per slot + cancellation
   L4: Idempotency-Key replays + cursor pagination
   L5: 5 attempts per email per rolling minute (429 + Retry-After)
@@ -21,11 +22,13 @@ from typing import Any
 
 import asyncpg
 from db import close_pool, get_pool
+from errors import BookingAPI, error_responses
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from textguard import CONTROL_CHARS_REASON, control_char_in
 
 API_KEY = os.environ.get("API_KEY", "clinic-dev-key")
 EMAIL_RE_TMPL = r"^[^\s@]+@[^\s@]+\.[^\s@]+$"
@@ -72,13 +75,21 @@ async def lifespan(app: FastAPI):
     await close_pool()
 
 
-app = FastAPI(title="Clinic booking API", version="2.0.0-python", lifespan=lifespan)
+# BookingAPI is FastAPI plus the published error components (api/errors.py): the routes
+# below reference them, and the generated document resolves. Documentation only.
+app = BookingAPI(title="Clinic booking API", version="2.0.0-python", lifespan=lifespan)
 
 # ---- error shape: every error is {"error": "<message>"} ---------------------
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, message: str):
+    """A deliberate HTTP error: the route picks the status and the message.
+
+    The handler below fixes the shape once, and api/errors.py documents that shape as the
+    shared OpenAPI components every route references.
+    """
+
+    def __init__(self, status: int, message: str) -> None:
         self.status = status
         self.message = message
 
@@ -156,10 +167,27 @@ def clean_str(v: Any) -> str:
     return v.strip() if isinstance(v, str) else (str(v) if isinstance(v, (int, float)) else "")
 
 
+def reject_control(value: str, field: str) -> str:
+    """U4-1 boundary: no ASCII control character reaches a bind parameter (api/textguard.py).
+
+    Postgres refuses NUL inside text outright, which surfaced as a 500; the rest of the C0
+    range was quietly stored as junk. Both now answer 400 with the field named, decided here
+    because this is the place the request is actually read.
+    """
+    if control_char_in(value) is not None:
+        raise ApiError(400, f"{field} {CONTROL_CHARS_REASON}")
+    return value
+
+
+def clean_body_str(v: Any, field: str) -> str:
+    """clean_str for one named body field, with the same boundary refusal applied."""
+    return reject_control(clean_str(v), field)
+
+
 # ---- level 1: reset ----------------------------------------------------------
 
 
-@app.post("/reset")
+@app.post("/reset", responses=error_responses("400", "401"))
 async def reset(request: Request):
     body = await body_json(request)
     slots = body.get("slots")
@@ -170,8 +198,8 @@ async def reset(request: Request):
         if not isinstance(s, dict):
             raise ApiError(400, "each slot must be an object")
         sid, provider, start, end = (
-            clean_str(s.get("id")),
-            clean_str(s.get("provider")),
+            clean_body_str(s.get("id"), "slot id"),
+            clean_body_str(s.get("provider"), "provider"),
             s.get("start"),
             s.get("end"),
         )
@@ -202,8 +230,12 @@ async def reset(request: Request):
 # ---- level 1: list slots -----------------------------------------------------
 
 
-@app.get("/slots")
+@app.get("/slots", responses=error_responses("400", "401"))
 async def slots(provider: str | None = None):
+    # U4-1: this filter value goes straight into a bind parameter, so the boundary check
+    # runs before the query instead of after Postgres rejects it with a 500.
+    if provider is not None:
+        reject_control(provider, "provider")
     pool = await get_pool()
     async with pool.acquire() as con:
         rows = await con.fetch(
@@ -221,13 +253,26 @@ async def slots(provider: str | None = None):
 # ---- book a slot (levels 1-5) ------------------------------------------------
 
 
-@app.post("/bookings")
+# status_code=201 is documentation, not behaviour: every return in this handler is an
+# explicit JSONResponse (201 for a booking, 400/404/409/429 through the branches, the stored
+# status on an idempotent replay), so the route answers exactly as it did before. What
+# changes is the published contract - the app creates a booking with 201 and never answers
+# 200 here, which U4's fuzzing surfaced once the error codes stopped hiding it.
+@app.post(
+    "/bookings",
+    status_code=201,
+    responses=error_responses("400", "401", "404", "409", "422", "429"),
+)
 async def create_booking(request: Request):
     body = await body_json(request)
-    idem_key = (request.headers.get("Idempotency-Key") or "").strip()
-    slot_id = clean_str(body.get("slot_id"))
-    name = clean_str(body.get("name"))
-    email = clean_str(body.get("email")).lower()
+    # U4-1: each string is checked as it is read, ahead of the idempotency and rate-limit
+    # lookups, so a rejected booking never reaches a bind parameter at all.
+    idem_key = reject_control(
+        (request.headers.get("Idempotency-Key") or "").strip(), "Idempotency-Key"
+    )
+    slot_id = clean_body_str(body.get("slot_id"), "slot_id")
+    name = clean_body_str(body.get("name"), "name")
+    email = clean_body_str(body.get("email"), "email").lower()
     body_hash = sha256(json.dumps({"slot_id": slot_id, "name": name, "email": email}))
 
     pool = await get_pool()
@@ -349,9 +394,9 @@ def decode_cursor(cursor: str) -> tuple[datetime, str]:
         raise ApiError(400, "invalid cursor") from err
 
 
-@app.get("/bookings")
+@app.get("/bookings", responses=error_responses("400", "401"))
 async def list_bookings(request: Request):
-    email = (request.query_params.get("email") or "").strip().lower()
+    email = reject_control((request.query_params.get("email") or "").strip().lower(), "email")
     if not email:
         raise ApiError(400, "email is required")
     limit_raw = request.query_params.get("limit")
@@ -393,8 +438,9 @@ async def list_bookings(request: Request):
 # ---- level 1: look up one booking --------------------------------------------
 
 
-@app.get("/bookings/{booking_id}")
+@app.get("/bookings/{booking_id}", responses=error_responses("400", "401", "404"))
 async def get_booking(booking_id: str):
+    reject_control(booking_id, "booking id")
     pool = await get_pool()
     async with pool.acquire() as con:
         row = await con.fetchrow("SELECT * FROM bookings WHERE id = $1", booking_id)
@@ -406,8 +452,9 @@ async def get_booking(booking_id: str):
 # ---- level 3: cancel ----------------------------------------------------------
 
 
-@app.delete("/bookings/{booking_id}")
+@app.delete("/bookings/{booking_id}", responses=error_responses("400", "401", "404", "409"))
 async def cancel_booking(booking_id: str):
+    reject_control(booking_id, "booking id")
     pool = await get_pool()
     async with pool.acquire() as con:
         row = await con.fetchrow(
