@@ -1,0 +1,25 @@
+# Scratch config for the U4 pre-release mutation pass only.
+# scripts/release-check.sh copies this file to .release-mutmut/pyproject.toml so that
+# mutmut and pytest are configured inside the scratch tree. The repo's own pytest
+# config (and every repo test) is untouched by the release pass.
+[project]
+name = "u4-mutation-sample"
+version = "0.0.0"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+# Same fast-gate flags the repo uses, so a mutant is judged by a fail-fast run.
+addopts = ["-q", "-x"]
+testpaths = ["tests"]
+# Fully-qualified (root-relative) so mutmut's mutant keys match the module the
+# tests import: sample.booking_pure, not booking_pure.
+pythonpath = ["."]
+
+[tool.mutmut]
+source_paths = ["sample"]
+mutants_dir = "mutants"
+# The scratch tree is deleted after the phase, so cache invalidation has to stay
+# inside the scratch tree and must not consult git.
+use_git_change_detection = false
+mutate_only_covered_lines = false
+track_dependencies = false

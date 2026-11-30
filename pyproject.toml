@@ -18,10 +18,12 @@ dependencies = [
 # ASGI transport. It was never imported by api/, so it moved out of runtime deps.
 dev = [
     "httpx==0.28.1",
+    "mutmut==3.9.0",
     "mypy==2.4.1",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
     "ruff==0.17.6",
+    "schemathesis==4.34.4",
 ]
 
 [tool.ruff]
@@ -48,6 +50,10 @@ ignore = ["E501"]
 # tests/ only; application code may not suppress S101.
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101"]
+# U4 pre-release sample harness (scripts/release-samples/): an assertion-based
+# mutation-test harness that is never collected by the repo suite. Same S101
+# rationale as tests/** - asserting is the whole point of the file.
+"scripts/release-samples/**" = ["S101"]
 
 [tool.mypy]
 # Gate 8 audited baseline for pre-existing api/ code (documented tech debt,

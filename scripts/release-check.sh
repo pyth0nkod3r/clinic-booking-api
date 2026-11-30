@@ -1,0 +1,466 @@
+#!/usr/bin/env bash
+# =====================================================================================
+# scripts/release-check.sh - deeper pre-release assurance pass (run 20261130-tdd-adoption)
+#
+# WHAT THIS IS
+#   A superset of "done". Phase 1 runs the fast gate (scripts/check.sh) unchanged, so a
+#   release pass always contains the definition of done. Phases 2 and 3 are the two
+#   slower passes CONSTITUTION.md §6 deliberately keeps out of the fast gate:
+#     2. Schemathesis OpenAPI contract fuzzing against the real ASGI app, over a real
+#        socket, backed by the scratch Postgres cluster.
+#     3. Sample-based mutmut mutation testing of the pure functions in api/.
+#   Budget: about 10 minutes on the target device (phone, 3.6 GB, no Docker). Every slow
+#   phase has an explicit wall-clock budget, an example budget and a request timeout.
+#
+# USAGE
+#   bash scripts/release-check.sh [options]
+#     -h | --help            print this header and exit
+#     --only LIST            comma list of fast,contract,mutation (default: all three)
+#     --skip-contract        shorthand for --only fast,mutation
+#     --skip-mutation        shorthand for --only fast,contract
+#     --contract-budget N    seconds per Schemathesis pass (--max-time)   [default 60]
+#     --mutation-budget N    wall-clock cap for the whole mutation phase   [default 420]
+#     --mutation-children N  parallel mutmut workers (memory-bound)        [default 3]
+#     --mutation-score N     minimum percent of judged mutants killed      [default 90]
+#     --port N               scratch uvicorn port, default 8137 (next free one is used)
+#     --accept-baseline      write this run's contract failures into
+#                            .release-schemathesis-baseline.json (operator-only decision)
+#     --no-baseline          ignore an existing baseline file
+#   Exit status: 0 only when every selected phase passes, non-zero on any genuine failure.
+#
+# HARD RULES THIS SCRIPT OBEYS
+#   - Never reads .env. It exports its own scratch API_KEY, so the app's constant-time
+#     key comparison is exercised against a value the script itself chose.
+#   - No Docker. Postgres only: the scratch cluster, reached through the single DSN rule
+#     in tests/dsn_env.py, the same precedence scripts/check.sh uses, probed with
+#     pg_isready before anything touches the app.
+#   - uv for python work; the fast-gate tools are run exactly as scripts/check.sh runs them.
+#   - scripts/check.sh and every repo test are executed, never edited.
+#   - No git write commands.
+#
+# RATE LIMITER: WHAT IS CONSTRAINED AND WHY (the limiter itself is NOT weakened)
+#   api/server.py implements level 5: five booking attempts per *email* in a rolling 60
+#   seconds, answered with 429 + Retry-After (asserted in tests/test_booking_flows.py).
+#   A fuzzer firing hundreds of bodies at POST /bookings trips it legitimately. The
+#   limiter is left untouched and the fuzzing is shaped around it:
+#     - Pass A "strict" covers every operation except POST /bookings and POST /reset with
+#       the full check set including status_code_conformance. No rate-limited operation is
+#       in this pass, so 429 cannot distort it.
+#     - Pass B covers POST /bookings alone, with --rate-limit auto so Schemathesis obeys
+#       every Retry-After it is given, and with status_code_conformance dropped for this
+#       one operation only. Reason: the app documents the 429 in code (shared error
+#       "limit_exceeded") but that documentation never reaches the generated OpenAPI
+#       (finding U4-2: components.responses is empty), so Schemathesis cannot tell a
+#       legitimate 429 from an undocumented 4xx. This is a single-operation, logged
+#       concession about our OpenAPI metadata - not a limiter change and not a general
+#       weakening of the check.
+#     - POST /reset is excluded from both passes: it truncates and re-seeds every table,
+#       destroying the state every other operation is being checked against. It is
+#       auth-guarded and covered by the repo suite.
+#   Both exclusions are echoed in the phase summary so a reader never has to guess.
+#
+# MUTATION SAMPLE: WHAT IS SAMPLED AND WHY
+#   Full-file mutation of api/server.py would mean roughly a thousand mutants, each one a
+#   pytest run against Postgres - hours on this phone. The sample is therefore eight pure,
+#   side-effect-free functions plus the ApiError they raise, extracted from api/server.py
+#   verbatim with ast.get_source_segment (byte-identical source, so a mutant means what it
+#   says): iso, row_to_booking, row_to_slot, sha256, constant_time_eq, clean_str,
+#   encode_cursor, decode_cursor. That set carries the security- and contract-relevant
+#   logic: key comparison, cursor encode/decode, input cleaning, response serialisation.
+#   The sample is run in a scratch tree (scripts/release-samples/) so the repo's source and
+#   tests are never mutated or collected. This sample generates 121 mutants; at roughly
+#   2.5 s per mutant on this phone that is about 5 minutes, which is why the phase has a
+#   420 s cap and an explicit worker count (--max-children 3).
+#   Gate: the pass must judge every mutant it generated (an unfinished mutation run proves
+#   nothing) and must kill at least --mutation-score percent of the judged ones. Survivors
+#   are never silently accepted: their ids are written to .release-work/mutmut/survived.txt
+#   for a human to classify (behaviour change -> test gap or real defect; provably
+#   equivalent -> recorded as equivalent in the unit status note).
+#   Honest limit: the async DB handlers are NOT mutation-tested by this pass; extending the
+#   sample to them needs a Postgres-backed runner and a bigger budget than a phone has.
+#
+# DEVICE TOOLING DEPENDENCY (documented, workspace-level, not a project dependency)
+#   mutmut 3.9 needs CPython multiprocessing. This proot container has no /dev/shm and
+#   cannot create one, so named semaphores (sem_open -> ENOENT) and the multiprocessing
+#   heap both fail. The mutation phase therefore uses the workspace shim pair:
+#     LD_PRELOAD=/workspace/.tools/posixsem/sem_shim.so  (flock-backed named semaphores)
+#     PYTHONPATH=<scratch> with scripts/release-samples/sitecustomize.py (heap temp dir)
+#   If the shim is missing the mutation phase reports BLOCKED with the exact evidence
+#   instead of pretending the pass happened.
+# =====================================================================================
+set -uo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO" || exit 2
+
+SCRATCH="$REPO/.release-work"
+MUTDIR="$SCRATCH/mutmut"
+ST_REPORT="$SCRATCH/schemathesis-report"
+BASELINE="$REPO/.release-schemathesis-baseline.json"
+SEM_SHIM="/workspace/.tools/posixsem/sem_shim.so"
+SEM_STATE="/workspace/.tools/posixsem/state"
+PG_LOCAL_PID=""
+PG_LOCAL_LOG="$SCRATCH/pg-local.log"
+
+PHASES="fast,contract,mutation"
+CONTRACT_BUDGET=60
+MUTATION_BUDGET=420
+MUT_CHILDREN=3
+MUT_SCORE=90
+PORT=8137
+USE_BASELINE=1
+ACCEPT_BASELINE=0
+
+usage() {
+  sed -n '/^# ===/,/^# ====/p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --only) PHASES="$2"; shift 2 ;;
+    --skip-contract) PHASES="fast,mutation"; shift ;;
+    --skip-mutation) PHASES="fast,contract"; shift ;;
+    --contract-budget) CONTRACT_BUDGET="$2"; shift 2 ;;
+    --mutation-budget) MUTATION_BUDGET="$2"; shift 2 ;;
+    --mutation-children) MUT_CHILDREN="$2"; shift 2 ;;
+    --mutation-score) MUT_SCORE="$2"; shift 2 ;;
+    --port) PORT="$2"; shift 2 ;;
+    --accept-baseline) ACCEPT_BASELINE=1; shift ;;
+    --no-baseline) USE_BASELINE=0; shift ;;
+    *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
+  esac
+done
+
+want() { case ",${PHASES}," in *",$1,"*) return 0 ;; esac; return 1; }
+
+PYVENV="$REPO/.venv"
+ST_BIN="$PYVENV/bin/schemathesis"
+MUT_BIN="$PYVENV/bin/mutmut"
+UVICORN_BIN="$PYVENV/bin/uvicorn"
+
+SERVER_PID=""
+R_FAST="skipped"
+R_CONTRACT="skipped"
+R_MUTATION="skipped"
+OVERALL=0
+T_START=$(date +%s)
+
+cleanup() {
+  if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+    kill -TERM "$SERVER_PID" 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$SERVER_PID" 2>/dev/null || break
+      sleep 0.5
+    done
+    kill -KILL "$SERVER_PID" 2>/dev/null
+    wait "$SERVER_PID" 2>/dev/null
+    echo "uvicorn (pid $SERVER_PID) stopped"
+  fi
+  if [ -n "$PG_LOCAL_PID" ] && kill -0 "$PG_LOCAL_PID" 2>/dev/null; then
+    kill -TERM "$PG_LOCAL_PID" 2>/dev/null
+    sleep 2
+    echo "scratch Postgres (pid $PG_LOCAL_PID) stopped - knowledge/local-postgres.md: on demand, never kept running"
+  fi
+  rm -rf "$SEM_STATE" 2>/dev/null
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p "$SCRATCH"
+
+# Scratch Postgres: probe first, and only start the workspace cluster if it is
+# down (started as a child of this script and stopped by the trap, because
+# knowledge/local-postgres.md says on demand, never kept running).
+ensure_pg() {
+  pg_isready -h 127.0.0.1 -p 5433 -U clinic -d clinic_test -t 5 >/dev/null 2>&1 && return 0
+  echo "scratch Postgres down - starting it for the duration of this pass"
+  bash /workspace/multiagent/tools/pg-local.sh run > "$PG_LOCAL_LOG" 2>&1 &
+  PG_LOCAL_PID=$!
+  for _ in $(seq 1 60); do
+    pg_isready -h 127.0.0.1 -p 5433 -U clinic -d clinic_test -t 2 >/dev/null 2>&1 && return 0
+    kill -0 "$PG_LOCAL_PID" 2>/dev/null || break
+    sleep 1
+  done
+  echo "scratch Postgres did not come up - see $PG_LOCAL_LOG"
+  return 1
+}
+
+echo "== release-check: repo $REPO | phases $PHASES =="
+if want fast || want contract; then
+  ensure_pg || echo "warning: proceeding without Postgres; DB-backed phases will report BLOCKED"
+fi
+
+# -------------------------------------------------------------------------------------
+# Phase 1: the fast gate, unchanged. A release pass is a superset of "done".
+# -------------------------------------------------------------------------------------
+if want fast; then
+  echo
+  echo "--- phase 1/3 fast gate: bash scripts/check.sh (unchanged) ---"
+  bash scripts/check.sh
+  rc=$?
+  R_FAST="exit $rc"
+  [ $rc -eq 0 ] || OVERALL=1
+  echo "phase 1 fast gate: $R_FAST"
+fi
+
+# -------------------------------------------------------------------------------------
+# Phase 2: Schemathesis contract fuzzing against the real app over a real socket.
+# -------------------------------------------------------------------------------------
+if want contract; then
+  echo
+  echo "--- phase 2/3 contract fuzzing (Schemathesis) ---"
+
+  DSN_FIELDS="$(uv run --no-sync python tests/dsn_env.py)"
+  IFS=$'\x1f' read -r DSN_STATE PG_HOST PG_PORT PG_DB PG_USER PG_SOCK DSN_NOTE <<< "$DSN_FIELDS"
+  if [ "$DSN_STATE" = "refused" ]; then
+    R_CONTRACT="BLOCKED (test DSN refused: $DSN_NOTE)"
+    OVERALL=1
+  else
+    if [ -n "$DSN_NOTE" ]; then echo "dsn note: $DSN_NOTE"; fi
+    pg_isready -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -t 10
+    if [ $? -ne 0 ]; then
+      R_CONTRACT="BLOCKED (Postgres $PG_HOST:$PG_PORT unreachable - start it as a persistent background task: bash /workspace/multiagent/tools/pg-local.sh run)"
+      OVERALL=1
+    elif [ ! -x "$ST_BIN" ]; then
+      R_CONTRACT="BLOCKED (schemathesis not installed in $PYVENV)"
+      OVERALL=1
+    else
+      mkdir -p "$SCRATCH" "$ST_REPORT"
+
+      # Scratch DSN for the server process, and a scratch key the script chose. Nothing
+      # here reads .env: the app falls back to env only.
+      DSN="postgres://${PG_USER}@${PG_HOST}:${PG_PORT}/${PG_DB}"
+      export API_KEY="u4-release-scratch-key"
+      export DATABASE_URL="$DSN"
+
+      # pick a free scratch port
+      PORT="$(uv run --no-sync python - "$PORT" <<'PY'
+import socket, sys
+start = int(sys.argv[1])
+for p in (start, start + 1, start + 2, 8199, 7777, 9911):
+    with socket.socket() as s:
+        s.settimeout(1)
+        try:
+            s.bind(("127.0.0.1", p))
+        except OSError:
+            continue
+        print(p)
+        break
+PY
+)"
+      echo "server: uvicorn 127.0.0.1:$PORT | db $PG_HOST:$PG_PORT/$PG_DB | auth X-API-Key (scratch value)"
+
+      ( cd api && exec "$UVICORN_BIN" server:app --host 127.0.0.1 --port "$PORT" --log-level warning ) \
+        > "$SCRATCH/uvicorn.log" 2>&1 &
+      SERVER_PID=$!
+
+      READY=0
+      for _ in $(seq 1 40); do
+        if curl -sf -o /dev/null "http://127.0.0.1:$PORT/openapi.json"; then READY=1; break; fi
+        if ! kill -0 "$SERVER_PID" 2>/dev/null; then break; fi
+        sleep 0.5
+      done
+      if [ $READY -ne 1 ]; then
+        R_CONTRACT="BLOCKED (uvicorn did not serve /openapi.json - see $SCRATCH/uvicorn.log)"
+        OVERALL=1
+        cat "$SCRATCH/uvicorn.log"
+      else
+        # FastAPI derives operationIds from the handler name and the path
+        # (create_booking_bookings_post, reset_reset_post). They are read from the
+        # live document instead of being hard-coded, so a renamed handler cannot
+        # silently turn the exclusions into no-ops.
+        OPIDS="$(uv run --no-sync python - "http://127.0.0.1:$PORT/openapi.json" <<'PY'
+import json
+import sys
+import urllib.request
+
+with urllib.request.urlopen(sys.argv[1], timeout=10) as response:
+    doc = json.loads(response.read().decode())
+found = {}
+for path, ops in doc.get("paths", {}).items():
+    for method, op in ops.items():
+        if method in {"get", "post", "put", "delete", "patch"}:
+            found[f"{method.upper()} {path}"] = op.get("operationId")
+print(found.get("POST /bookings", ""))
+print(found.get("POST /reset", ""))
+PY
+)"
+        OPID_BOOKINGS="$(printf '%s\n' "$OPIDS" | sed -n 1p)"
+        OPID_RESET="$(printf '%s\n' "$OPIDS" | sed -n 2p)"
+        if [ -z "$OPID_BOOKINGS" ] || [ -z "$OPID_RESET" ]; then
+          echo "filter discovery failed for POST /bookings or POST /reset"
+        fi
+        echo "operations: POST /bookings = $OPID_BOOKINGS, POST /reset = $OPID_RESET"
+
+        ST_COMMON=(run "http://127.0.0.1:$PORT/openapi.json"
+          --header "X-API-Key: $API_KEY"
+          --workers 1
+          --request-timeout 10
+          --rate-limit auto
+          --max-time "$CONTRACT_BUDGET"
+          --phases examples,coverage,fuzzing
+          --generation-database none
+          --suppress-health-check data_too_large,filter_too_much,too_slow,large_base_example
+          --no-color)
+        if [ $USE_BASELINE -eq 1 ] && [ -f "$BASELINE" ]; then
+          ST_COMMON+=(--baseline "$BASELINE")
+          echo "baseline: comparing against $BASELINE"
+        fi
+        if [ $ACCEPT_BASELINE -eq 1 ]; then
+          ST_COMMON+=(--baseline-update)
+          echo "baseline: this run's failures will be recorded as accepted in $BASELINE"
+        fi
+
+        ST_EXCLUDE_A=(--exclude-path /reset)
+        [ -n "$OPID_RESET" ] && ST_EXCLUDE_A+=(--exclude-operation-id "$OPID_RESET")
+        [ -n "$OPID_BOOKINGS" ] && ST_EXCLUDE_A+=(--exclude-operation-id "$OPID_BOOKINGS")
+
+        echo "pass A (strict, all operations except POST /reset and POST /bookings):"
+        timeout $(( CONTRACT_BUDGET + 30 )) "$ST_BIN" "${ST_COMMON[@]}" \
+          --max-examples 30 --max-failures 10 \
+          --checks not_a_server_error,status_code_conformance,content_type_conformance,response_schema_conformance \
+          "${ST_EXCLUDE_A[@]}" \
+          --report-dir "$ST_REPORT/strict" --report json
+        RC_A=$?
+        [ $RC_A -eq 0 ] || OVERALL=1
+
+        if [ -z "$OPID_BOOKINGS" ]; then
+          R_CONTRACT="BLOCKED (could not resolve the POST /bookings operationId, so the 429 concession cannot be scoped to one operation); pass A exit $RC_A"
+          OVERALL=1
+        else
+          echo "pass B (POST /bookings only; 429 accepted by dropping status_code_conformance for this operation only):"
+          timeout $(( CONTRACT_BUDGET + 30 )) "$ST_BIN" "${ST_COMMON[@]}" \
+            --max-examples 15 --max-failures 5 \
+            --checks not_a_server_error,content_type_conformance,response_schema_conformance \
+            --include-operation-id "$OPID_BOOKINGS" \
+            --report-dir "$ST_REPORT/bookings" --report json
+          RC_B=$?
+          [ $RC_B -eq 0 ] || OVERALL=1
+          R_CONTRACT="pass A exit $RC_A, pass B exit $RC_B (POST /reset excluded: destroys state; POST /bookings: 429 concession, see header)"
+        fi
+      fi
+      cleanup
+      SERVER_PID=""
+    fi
+  fi
+  echo "phase 2 contract: $R_CONTRACT"
+fi
+
+# -------------------------------------------------------------------------------------
+# Phase 3: sample-based mutation testing (mutmut), scratch tree only.
+# -------------------------------------------------------------------------------------
+if want mutation; then
+  echo
+  echo "--- phase 3/3 mutation testing (mutmut, sampled) ---"
+  if [ ! -x "$MUT_BIN" ]; then
+    R_MUTATION="BLOCKED (mutmut not installed in $PYVENV)"
+    OVERALL=1
+  elif [ ! -f "$SEM_SHIM" ]; then
+    R_MUTATION="BLOCKED (device shim $SEM_SHIM missing: this container has no /dev/shm, so CPython multiprocessing - and mutmut - cannot run)"
+    OVERALL=1
+  else
+    rm -rf "$MUTDIR"
+    mkdir -p "$MUTDIR/sample" "$MUTDIR/tests"
+
+    # Verbatim extract of the sampled functions - same text the app runs.
+    uv run --no-sync python - "$MUTDIR" <<'PY'
+import ast
+import pathlib
+import sys
+
+target = pathlib.Path(sys.argv[1])
+src = pathlib.Path("api/server.py").read_text()
+tree = ast.parse(src)
+NAMES = [
+    "iso",
+    "row_to_booking",
+    "row_to_slot",
+    "sha256",
+    "constant_time_eq",
+    "ApiError",
+    "clean_str",
+    "encode_cursor",
+    "decode_cursor",
+]
+chunks = [
+    ast.get_source_segment(src, node)
+    for node in tree.body
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in NAMES
+]
+missing = sorted(set(NAMES) - {c.split("\n", 1)[0].split("(")[0].replace("def ", "").replace("class ", "") for c in chunks})
+if missing:
+    raise SystemExit(f"sample extraction failed, not found in api/server.py: {missing}")
+header = (
+    '"""VERBATIM EXTRACT - generated by scripts/release-check.sh, do not edit.\n\n'
+    "Source: api/server.py, pulled with ast.get_source_segment so the mutated text is\n"
+    "byte-identical to the shipped code for these functions.\n\"\"\"\n"
+    "import base64\nimport hashlib\nimport hmac\nimport json\nfrom datetime import UTC, datetime\nfrom typing import Any\n\nimport asyncpg\n\n\n"
+)
+(target / "sample" / "booking_pure.py").write_text(header + "\n\n\n".join(chunks) + "\n")
+(target / "sample" / "__init__.py").write_text("")
+print(f"sample: {len(chunks)} defs extracted from api/server.py")
+PY
+    cp scripts/release-samples/tests_booking_pure.py "$MUTDIR/tests/test_booking_pure.py"
+    cp scripts/release-samples/mutmut-scratch-pyproject.toml "$MUTDIR/pyproject.toml"
+    cp scripts/release-samples/sitecustomize.py "$MUTDIR/sitecustomize.py"
+
+    echo "sample: 8 pure functions + ApiError from api/server.py; harness scripts/release-samples/tests_booking_pure.py"
+    T_MUT=$(date +%s)
+    ( cd "$MUTDIR" && LD_PRELOAD="$SEM_SHIM" PYTHONPATH="$MUTDIR" timeout "$MUTATION_BUDGET" "$MUT_BIN" run --max-children "$MUT_CHILDREN" ) \
+      > "$MUTDIR/mutmut-run.log" 2>&1
+    RC_MUT=$?
+    ( cd "$MUTDIR" && LD_PRELOAD="$SEM_SHIM" PYTHONPATH="$MUTDIR" "$MUT_BIN" results ) > "$MUTDIR/mutmut-results.txt" 2>&1
+
+    # mutmut writes progress with carriage returns, so flatten them before parsing.
+    # Counters come from mutmut's own summary line, e.g.
+    #   121/121  🎉 113 🫥 0 ⏰ 0 🤔 0  🙁 8 🔇 0 🧙 0
+    SUMMARY_LINE="$(tr '\r' '\n' < "$MUTDIR/mutmut-run.log" | grep -oE '[0-9]+/[0-9]+ +.*' | tail -1)"
+    DONE="$(printf '%s' "$SUMMARY_LINE" | sed -n 's#^\([0-9][0-9]*\)/\([0-9][0-9]*\).*#\1#p')"
+    TOTAL_MUT="$(printf '%s' "$SUMMARY_LINE" | sed -n 's#^\([0-9][0-9]*\)/\([0-9][0-9]*\).*#\2#p')"
+    KILLED="$(printf '%s' "$SUMMARY_LINE" | grep -oP '🎉 \K[0-9]+' || true)"
+    NOT_COVERED="$(printf '%s' "$SUMMARY_LINE" | grep -oP '🫥 \K[0-9]+' || true)"
+    TIMEOUTS="$(printf '%s' "$SUMMARY_LINE" | grep -oP '⏰ \K[0-9]+' || true)"
+    SUSPICIOUS="$(printf '%s' "$SUMMARY_LINE" | grep -oP '🤔 \K[0-9]+' || true)"
+    SURVIVED="$(printf '%s' "$SUMMARY_LINE" | grep -oP '🙁 \K[0-9]+' || true)"
+    MUT_SECONDS=$(( $(date +%s) - T_MUT ))
+    KILLED=${KILLED:-0}; SURVIVED=${SURVIVED:-0}; TIMEOUTS=${TIMEOUTS:-0}
+    SUSPICIOUS=${SUSPICIOUS:-0}; NOT_COVERED=${NOT_COVERED:-0}
+    CHECKED=$(( KILLED + SURVIVED + TIMEOUTS + SUSPICIOUS ))
+    if [ "$CHECKED" -gt 0 ]; then
+      SCORE=$(( (100 * KILLED) / CHECKED ))
+    else
+      SCORE=0
+    fi
+    grep ': survived' "$MUTDIR/mutmut-results.txt" | sed 's/^ *//' > "$MUTDIR/survived.txt" 2>/dev/null
+
+    if [ -z "$TOTAL_MUT" ] || [ "$TOTAL_MUT" = "0" ]; then
+      R_MUTATION="BLOCKED (no mutants ran - see $MUTDIR/mutmut-run.log; mutmut exit $RC_MUT)"
+      tail -12 "$MUTDIR/mutmut-run.log"
+      OVERALL=1
+    elif [ $RC_MUT -eq 124 ] || [ $RC_MUT -eq 143 ] || [ "${DONE:-0}" -lt "$TOTAL_MUT" ]; then
+      R_MUTATION="FAIL (incomplete: ${CHECKED}/${TOTAL_MUT} mutants judged before the ${MUTATION_BUDGET}s cap; an unfinished mutation pass proves nothing)"
+      OVERALL=1
+    elif [ "$SCORE" -lt "$MUT_SCORE" ]; then
+      R_MUTATION="FAIL (mutation score ${SCORE}% < ${MUT_SCORE}%: ${KILLED} killed, ${SURVIVED} survived, ${TIMEOUTS} timeout, ${SUSPICIOUS} suspicious, ${NOT_COVERED} not covered, ${MUT_SECONDS}s; survivor list in $MUTDIR/survived.txt)"
+      OVERALL=1
+    else
+      R_MUTATION="PASS (${TOTAL_MUT} mutants judged in ${MUT_SECONDS}s: ${KILLED} killed, score ${SCORE}%, ${SURVIVED} survived, ${TIMEOUTS} timeout, ${SUSPICIOUS} suspicious, ${NOT_COVERED} not covered)"
+    fi
+  fi
+  echo "phase 3 mutation: $R_MUTATION"
+fi
+
+TOTAL=$(( $(date +%s) - T_START ))
+echo
+echo "==================== RELEASE CHECK SUMMARY ===================="
+echo "fast gate     : $R_FAST"
+echo "contract      : $R_CONTRACT"
+echo "mutation      : $R_MUTATION"
+echo "total time    : ${TOTAL}s"
+echo "artifacts     : $SCRATCH (gitignored)"
+if [ $OVERALL -eq 0 ]; then
+  echo "RELEASE CHECK: PASS"
+else
+  echo "RELEASE CHECK: FAIL"
+fi
+exit $OVERALL

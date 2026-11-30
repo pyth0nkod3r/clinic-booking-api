@@ -11,3 +11,7 @@ __pycache__/
 web/node_modules/
 web/build/
 .DS_Store
+
+# U4 pre-release scratch (schemathesis reports, mutmut mutant tree)
+.release-work/
+.schemathesis/
