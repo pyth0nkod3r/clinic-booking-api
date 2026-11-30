@@ -10,102 +10,116 @@ test DSN before the app's pool opens. There is no sqlite dependency and no skip
 path: an unreachable Postgres fails the session and prints the exact command
 that starts the server.
 
-DSN precedence (highest first), then written back into DATABASE_URL:
-  1. TEST_DATABASE_URL - explicit scratch DSN, used verbatim
+DSN precedence now lives in ONE place, tests/dsn_env.py, because scripts/check.sh's
+pg_isready probe has to resolve the same database (critic finding F-1: the bash
+probe used to re-parse the URLs itself while claiming parity). Stated here for
+readers only - the code is dsn_env.resolve_test_dsn:
+  1. TEST_DATABASE_URL - explicit scratch DSN, used verbatim, but refused outright
+                         unless it is loopback or a unix socket (finding F-2)
   2. DATABASE_URL      - only if it is already a *_test database off loopback
   3. TEST_DSN_DEFAULT  - the standard workspace-local scratch DSN
-A production/Neon URL is rejected outright: a test suite never touches the
+A production URL is rejected, never quietly used: a test suite never touches the
 live database (knowledge/local-postgres.md).
 """
 
 import os
 import socket
 from collections.abc import AsyncIterator
-from urllib.parse import urlparse
 
 import asyncpg
 import db
 import httpx
 import pytest
 import pytest_asyncio
+from dsn_env import (
+    DEFAULT_UNIX_SOCKET_DIRS,
+    PgTarget,
+    ProductionDatabaseError,
+    parse_pg_target,
+    resolve_test_dsn,
+)
 
-TEST_DSN_DEFAULT = "postgres://clinic@127.0.0.1:5433/clinic_test"
 TEST_API_KEY = "u2a-scratch-key"
-LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 # From knowledge/local-postgres.md: the durable shim cluster is controlled by
-# pg-local.sh (data dir /workspace/.local/pgdata, port 5433), so a dead test DB
-# is self-fixing from the message alone.
-PG_START_COMMAND = (
-    "bash /workspace/multiagent/tools/pg-local.sh ensure   # init if needed + start + role/db\n"
-    "bash /workspace/multiagent/tools/pg-local.sh status  # expect: PG UP 127.0.0.1:5433"
-)
+# pg-local.sh (data dir /workspace/.local/pgdata, port 5433). One command only,
+# the same one scripts/check.sh prints (critic finding F-3); `run` is the mode
+# built for a persistent background task, which is the only start that survives a
+# shell in this workspace.
+PG_START_COMMAND = "bash /workspace/multiagent/tools/pg-local.sh run"
+SOCKET_TIMEOUT_SECONDS = 10
 
 # bookings references slots, so the wipe cascades; RESTART IDENTITY keeps every
 # run identical instead of drifting sequence values between tests.
 APP_TABLES = ("bookings", "idempotency_keys", "rate_limit_attempts", "slots")
 RESET_SQL = "TRUNCATE " + ", ".join(APP_TABLES) + " RESTART IDENTITY CASCADE"
 
+try:
+    TEST_DSN, AMBIENT_DSN_NOTE = resolve_test_dsn()
+except ProductionDatabaseError as exc:
+    print(f"test DB: {exc}")
+    raise
+if AMBIENT_DSN_NOTE:
+    print(f"test DB: {AMBIENT_DSN_NOTE}")
+TEST_TARGET = parse_pg_target(TEST_DSN)
 
-def _host_port(dsn: str) -> tuple[str, int]:
-    parsed = urlparse(dsn)
-    return parsed.hostname or "127.0.0.1", parsed.port or 5433
-
-
-def _database(dsn: str) -> str:
-    return (urlparse(dsn).path or "").lstrip("/")
-
-
-def resolve_test_dsn() -> str:
-    """Pick the scratch DSN the suite is allowed to use (see precedence above)."""
-    explicit = os.environ.get("TEST_DATABASE_URL", "").strip()
-    if explicit:
-        return explicit
-    ambient = os.environ.get("DATABASE_URL", "").strip()
-    if (
-        ambient
-        and _host_port(ambient)[0] in LOOPBACK_HOSTS
-        and _database(ambient).endswith("_test")
-    ):
-        return ambient
-    return TEST_DSN_DEFAULT
-
-
-def _reject_production_dsn(dsn: str) -> str:
-    host = _host_port(dsn)[0]
-    if "neon.tech" in host:
-        raise RuntimeError(
-            f"refusing to run tests against the production Neon host ({host}); "
-            "set TEST_DATABASE_URL to a disposable scratch database "
-            "(knowledge/local-postgres.md)."
-        )
-    return dsn
-
-
-TEST_DSN = _reject_production_dsn(resolve_test_dsn())
 os.environ["DATABASE_URL"] = TEST_DSN
 os.environ.setdefault("API_KEY", TEST_API_KEY)
+
+
+def _connect_tcp(target: PgTarget) -> str | None:
+    """None when the TCP endpoint answers; otherwise the reason it did not."""
+    try:
+        with socket.create_connection((target.host, target.port), timeout=SOCKET_TIMEOUT_SECONDS):
+            return None
+    except OSError as exc:
+        return f"{target.host}:{target.port} ({exc})"
+
+
+def _connect_unix(target: PgTarget) -> str | None:
+    """None when a Postgres socket directory answers; otherwise the last reason seen."""
+    if target.socket_dir:
+        candidates = [target.socket_dir]
+    else:
+        candidates = list(DEFAULT_UNIX_SOCKET_DIRS)
+    last_reason = "no unix socket directory configured"
+    for directory in candidates:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(SOCKET_TIMEOUT_SECONDS)
+                sock.connect(target.socket_path(directory))
+            return None
+        except OSError as exc:
+            last_reason = f"{target.socket_path(directory)} ({exc})"
+    return last_reason
+
+
+def connect_target(target: PgTarget) -> str | None:
+    """Probe the resolved endpoint with the stdlib: None means reachable."""
+    if target.is_unix_socket:
+        return _connect_unix(target)
+    return _connect_tcp(target)
 
 
 @pytest.fixture(scope="session", autouse=True)
 def postgres_reachable() -> None:
     """Fail the whole session, loudly, when the test Postgres is down.
 
-    Dependency-free: a stdlib TCP connect, because pg_isready does not exist in
-    this workspace and trusting it silently downgraded the suite before.
+    Dependency-free: a stdlib socket connect of the endpoint tests/dsn_env.py
+    resolved, so a bare `pytest` run refuses on its own. pg_isready IS installed
+    here (/usr/bin/pg_isready) and is what scripts/check.sh probes; conftest does
+    not depend on it, but both sides probe the same host, port and database.
     """
-    host, port = _host_port(TEST_DSN)
-    try:
-        with socket.create_connection((host, port), timeout=10):
-            return
-    except OSError as exc:
-        raise RuntimeError(
-            f"test DB: Postgres UNREACHABLE at {host}:{port} ({exc}). "
-            "Start the workspace-local cluster (knowledge/local-postgres.md path A), "
-            "then re-run:\n"
-            f"  {PG_START_COMMAND}\n"
-            "See /workspace/multiagent/knowledge/local-postgres.md."
-        ) from exc
+    reason = connect_target(TEST_TARGET)
+    if reason is None:
+        return
+    raise RuntimeError(
+        f"test DB: Postgres UNREACHABLE at {TEST_TARGET.describe()} ({reason}). "
+        "Start the workspace-local cluster (knowledge/local-postgres.md path A) as a "
+        "persistent background task, then re-run:\n"
+        f"  {PG_START_COMMAND}\n"
+        "See /workspace/multiagent/knowledge/local-postgres.md."
+    )
 
 
 @pytest_asyncio.fixture(loop_scope="session", scope="session")
