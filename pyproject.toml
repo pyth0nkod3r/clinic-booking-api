@@ -11,11 +11,14 @@ dependencies = [
 ]
 
 [dependency-groups]
+# Gate 14 (build once, pin exactly): dev tooling pinned to the versions
+# resolved in uv.lock so the fast gate is reproducible byte-for-byte.
+# Runtime deps deliberately untouched (U1 scope).
 dev = [
-    "mypy>=2.4.1",
-    "pytest>=9.2.0",
-    "pytest-asyncio>=1.5.0",
-    "ruff>=0.17.6",
+    "mypy==2.4.1",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "ruff==0.17.6",
 ]
 
 [tool.ruff]
@@ -23,16 +26,25 @@ dev = [
 # 100 per knowledge/code-quality.md machine thresholds.
 line-length = 100
 target-version = "py312"
-extend-exclude = [".venv", ".uv-cache", "web"]
+# `web` = React SPA (no Python); .corrupt-venv* quarantines any damaged
+# virtualenv kept for forensics until the orchestrator deletes it.
+extend-exclude = [".venv", ".corrupt-venv*", ".uv-cache", "web"]
 
 [tool.ruff.lint]
-# Backend rule set from the gates machine table.
-select = ["E", "F", "I", "B", "UP"]
+# Backend rule set from the gates machine table (S = gate 5 security smells;
+# DTZ = machine-config directive for naive datetime handling).
+select = ["E", "F", "I", "B", "UP", "S", "DTZ"]
 # Gate 8 audit: the ONLY ignore is E501, which the machine table assigns to
 # the formatter ("ruff format, line-length 100 (E501 ignored)"). The formatter
 # cannot split long SQL/URL string literals, and scripts/check.sh enforces
 # `ruff format --check` as the actual line rule. No blanket ignores.
 ignore = ["E501"]
+
+# Gate 8 audit: S101 (assert detected) is the machine-table carve-out for
+# tests — pytest asserts are the design of the test suite itself. Scoped to
+# tests/ only; application code may not suppress S101.
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
 
 [tool.mypy]
 # Gate 8 audited baseline for pre-existing api/ code (documented tech debt,
@@ -59,6 +71,9 @@ module = ["asyncpg.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
+# Fast-gate flags live in config so a bare `pytest` is quiet and fail-fast;
+# scripts/check.sh relies on this instead of duplicating CLI flags.
+addopts = ["-q", "-x"]
 testpaths = ["tests"]
 # api/server.py imports its sibling module as `from db import ...`, so api/
 # must be on sys.path for the suite to import the app.

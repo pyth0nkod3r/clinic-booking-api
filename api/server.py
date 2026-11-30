@@ -371,8 +371,14 @@ async def list_bookings(request: Request):
 
     pool = await get_pool()
     async with pool.acquire() as con:
+        # Gate 8 zero-day audit of the S608 on this statement: `where` is
+        # assembled only from the constant fragments assigned above
+        # ("email = $1" plus the fixed cursor-comparison clause), and the
+        # LIMIT placeholder number is derived from len(args) — no user input
+        # is ever interpolated into the SQL text; every value binds through
+        # asyncpg $N parameters. Verified false positive, single-line noqa.
         rows = await con.fetch(
-            f"SELECT * FROM bookings WHERE {where} ORDER BY created_at ASC, id ASC LIMIT ${len(args) + 1}",
+            f"SELECT * FROM bookings WHERE {where} ORDER BY created_at ASC, id ASC LIMIT ${len(args) + 1}",  # noqa: S608
             *args,
             limit + 1,
         )

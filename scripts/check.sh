@@ -29,19 +29,43 @@ else
   echo "mypy: SKIPPED (no [tool.mypy] / mypy.ini in project; configure in the config unit)"
 fi
 
-echo "== 4/4 pytest -q -x =="
+echo "== 4/4 pytest (quiet + fail-fast via [tool.pytest.ini_options] addopts) =="
 # DB backend selection: no live-DB hard dependency.
-# If a Postgres/Neon test branch URL is present and reachable, use it;
-# otherwise fall back to SQLite so the suite still runs in this container.
-if [ -n "${DATABASE_URL:-}" ] && command -v pg_isready >/dev/null 2>&1 \
-   && pg_isready -q 2>/dev/null; then
-  echo "test DB: Postgres/Neon (DATABASE_URL reachable)"
+# F3 fix: probe the endpoint ACTUALLY configured in DATABASE_URL (scheme,
+# user, host, port, db parsed with POSIX parameter expansion; the URL value
+# is never echoed). The plain localhost probe runs only when DATABASE_URL is
+# unset. Unreachable Postgres still falls back to SQLite exactly as before.
+pg_probe() {
+  if [ -z "${DATABASE_URL:-}" ]; then
+    pg_isready -q 2>/dev/null
+    return $?
+  fi
+  rest=${DATABASE_URL#*://}
+  creds=${rest%%/*}
+  db=${rest#*/}
+  [ "$db" = "$rest" ] && db=""
+  db=${db%%\?*}
+  case "$creds" in
+    *@*) user=${creds%%@*}; hostport=${creds##*@} ;;
+    *) user=""; hostport=$creds ;;
+  esac
+  host=${hostport%%:*}
+  port=${hostport##*:}
+  [ "$port" = "$hostport" ] && port=5432
+  [ -n "$host" ] || host=localhost
+  probe_args=(-q -h "$host" -p "$port")
+  [ -n "$db" ] && probe_args+=(-d "$db")
+  [ -n "$user" ] && probe_args+=(-U "$user")
+  pg_isready "${probe_args[@]}" 2>/dev/null
+}
+if command -v pg_isready >/dev/null 2>&1 && pg_probe; then
+  echo "test DB: Postgres/Neon (DATABASE_URL endpoint reachable)"
 else
   echo "test DB: SQLite fallback (no reachable Postgres in this environment)"
   export TEST_DB_BACKEND=sqlite
 fi
-if command -v pytest >/dev/null 2>&1; then pytest -q -x; rc=$?; else
-  uv run pytest -q -x; rc=$?; fi
+if command -v pytest >/dev/null 2>&1; then pytest; rc=$?; else
+  uv run pytest; rc=$?; fi
 [ $rc -eq 0 ] || status=1
 echo "pytest: $rc"
 

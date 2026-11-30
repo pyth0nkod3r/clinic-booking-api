@@ -5,7 +5,8 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .uv-cache/
-.corrupt-venv-20261130/
+.mutmut/
+.corrupt-venv*/
 .env
 web/node_modules/
 web/build/
