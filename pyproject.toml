@@ -9,3 +9,58 @@ dependencies = [
     "asyncpg>=0.32",
     "httpx>=0.29",
 ]
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.6",
+]
+
+[tool.ruff]
+# Gate 7 (style authority): ruff format is this repo's formatter, line-length
+# 100 per knowledge/code-quality.md machine thresholds.
+line-length = 100
+target-version = "py312"
+extend-exclude = [".venv", ".uv-cache", "web"]
+
+[tool.ruff.lint]
+# Backend rule set from the gates machine table.
+select = ["E", "F", "I", "B", "UP"]
+# Gate 8 audit: the ONLY ignore is E501, which the machine table assigns to
+# the formatter ("ruff format, line-length 100 (E501 ignored)"). The formatter
+# cannot split long SQL/URL string literals, and scripts/check.sh enforces
+# `ruff format --check` as the actual line rule. No blanket ignores.
+ignore = ["E501"]
+
+[tool.mypy]
+# Gate 8 audited baseline for pre-existing api/ code (documented tech debt,
+# NOT a blind suppression): api/server.py predates the TDD adoption and is
+# largely unannotated, and asyncpg.Record row access is Any-typed, so the
+# flags below are what can be honoured today without rewriting behaviour in
+# this config-only unit.
+# TODO(U3 typing): set disallow_untyped_defs = true and typed row helpers.
+files = ["api"]
+mypy_path = "api"
+python_version = "3.12"
+disallow_untyped_defs = false
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unreachable = true
+no_implicit_optional = true
+
+# Gate 8 audited override: asyncpg ships no py.typed marker or stubs as of
+# 0.32, so the import-untyped error is an upstream limitation, not our defect.
+# Scoped to asyncpg only; our own api/ modules stay checked.
+[[tool.mypy.overrides]]
+module = ["asyncpg.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# api/server.py imports its sibling module as `from db import ...`, so api/
+# must be on sys.path for the suite to import the app.
+pythonpath = ["api"]
+asyncio_default_fixture_loop_scope = "function"

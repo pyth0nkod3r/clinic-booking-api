@@ -13,23 +13,22 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import asyncpg
+from db import close_pool, get_pool
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from db import close_pool, get_pool
-
 API_KEY = os.environ.get("API_KEY", "clinic-dev-key")
 EMAIL_RE_TMPL = r"^[^\s@]+@[^\s@]+\.[^\s@]+$"
-import re
 
 EMAIL_RE = re.compile(EMAIL_RE_TMPL)
 API_PATHS = ("/reset", "/slots", "/bookings")
@@ -77,6 +76,7 @@ app = FastAPI(title="Clinic booking API", version="2.0.0-python", lifespan=lifes
 
 # ---- error shape: every error is {"error": "<message>"} ---------------------
 
+
 class ApiError(Exception):
     def __init__(self, status: int, message: str):
         self.status = status
@@ -116,6 +116,7 @@ async def unhandled_handler(request: Request, exc: Exception):
 
 # ---- auth (level 2): every API request needs X-API-Key ----------------------
 
+
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     # CORS preflight carries no credentials by design; let it through so the
@@ -144,8 +145,8 @@ app.add_middleware(
 async def body_json(request: Request) -> dict[str, Any]:
     try:
         data = await request.json()
-    except Exception:
-        raise ApiError(400, "invalid JSON body")
+    except Exception as err:
+        raise ApiError(400, "invalid JSON body") from err
     if not isinstance(data, dict):
         raise ApiError(400, "invalid JSON body")
     return data
@@ -157,6 +158,7 @@ def clean_str(v: Any) -> str:
 
 # ---- level 1: reset ----------------------------------------------------------
 
+
 @app.post("/reset")
 async def reset(request: Request):
     body = await body_json(request)
@@ -167,15 +169,19 @@ async def reset(request: Request):
     for s in slots:
         if not isinstance(s, dict):
             raise ApiError(400, "each slot must be an object")
-        sid, provider, start, end = (clean_str(s.get("id")), clean_str(s.get("provider")),
-                                     s.get("start"), s.get("end"))
+        sid, provider, start, end = (
+            clean_str(s.get("id")),
+            clean_str(s.get("provider")),
+            s.get("start"),
+            s.get("end"),
+        )
         if not sid or not provider or not isinstance(start, str) or not isinstance(end, str):
             raise ApiError(400, "each slot needs id, provider, start and end")
         try:
             start_dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
             end_dt = datetime.fromisoformat(end.replace("Z", "+00:00"))
-        except ValueError:
-            raise ApiError(400, "each slot needs id, provider, start and end")
+        except ValueError as err:
+            raise ApiError(400, "each slot needs id, provider, start and end") from err
         clean.append((sid, provider, start_dt, end_dt))
     if len({c[0] for c in clean}) != len(clean):
         raise ApiError(400, "duplicate slot ids")
@@ -195,6 +201,7 @@ async def reset(request: Request):
 
 # ---- level 1: list slots -----------------------------------------------------
 
+
 @app.get("/slots")
 async def slots(provider: str | None = None):
     pool = await get_pool()
@@ -212,6 +219,7 @@ async def slots(provider: str | None = None):
 
 
 # ---- book a slot (levels 1-5) ------------------------------------------------
+
 
 @app.post("/bookings")
 async def create_booking(request: Request):
@@ -273,13 +281,18 @@ async def create_booking(request: Request):
                 )
                 if not slot_row:
                     return JSONResponse(status_code=404, content={"error": "slot not found"})
-                if slot_row["start"] <= datetime.now(timezone.utc):
-                    return JSONResponse(status_code=400, content={"error": "slot has already started"})
+                if slot_row["start"] <= datetime.now(UTC):
+                    return JSONResponse(
+                        status_code=400, content={"error": "slot has already started"}
+                    )
                 booking_id = str(uuid.uuid4())
                 ins = await con.fetchrow(
                     """INSERT INTO bookings (id, slot_id, name, email, status)
                        VALUES ($1,$2,$3,$4,'confirmed') RETURNING *""",
-                    booking_id, slot_id, name, email,
+                    booking_id,
+                    slot_id,
+                    name,
+                    email,
                 )
                 result = row_to_booking(ins)
     except asyncpg.UniqueViolationError:
@@ -295,7 +308,9 @@ async def create_booking(request: Request):
                 """INSERT INTO idempotency_keys (key, body_hash, status_code, response_body)
                    VALUES ($1,$2,$3,$4) ON CONFLICT (key) DO NOTHING
                    RETURNING body_hash, status_code, response_body""",
-                idem_key, body_hash, status,
+                idem_key,
+                body_hash,
+                status,
                 result,  # jsonb codec serialises the dict itself
             )
             if not stored:
@@ -315,6 +330,7 @@ async def create_booking(request: Request):
 
 # ---- level 4: list a person's bookings ---------------------------------------
 
+
 def encode_cursor(created_at: datetime, booking_id: str) -> str:
     raw = json.dumps({"t": iso(created_at), "i": booking_id}).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
@@ -329,8 +345,8 @@ def decode_cursor(cursor: str) -> tuple[datetime, str]:
         if dt.tzinfo is None:
             raise ValueError("naive datetime")
         return dt, data["i"]
-    except Exception:
-        raise ApiError(400, "invalid cursor")
+    except Exception as err:
+        raise ApiError(400, "invalid cursor") from err
 
 
 @app.get("/bookings")
@@ -357,15 +373,19 @@ async def list_bookings(request: Request):
     async with pool.acquire() as con:
         rows = await con.fetch(
             f"SELECT * FROM bookings WHERE {where} ORDER BY created_at ASC, id ASC LIMIT ${len(args) + 1}",
-            *args, limit + 1,
+            *args,
+            limit + 1,
         )
     has_more = len(rows) > limit
     page = rows[:limit]
-    next_cursor = encode_cursor(page[-1]["created_at"], page[-1]["id"]) if has_more and page else None
+    next_cursor = (
+        encode_cursor(page[-1]["created_at"], page[-1]["id"]) if has_more and page else None
+    )
     return {"bookings": [row_to_booking(r) for r in page], "next_cursor": next_cursor}
 
 
 # ---- level 1: look up one booking --------------------------------------------
+
 
 @app.get("/bookings/{booking_id}")
 async def get_booking(booking_id: str):
@@ -378,6 +398,7 @@ async def get_booking(booking_id: str):
 
 
 # ---- level 3: cancel ----------------------------------------------------------
+
 
 @app.delete("/bookings/{booking_id}")
 async def cancel_booking(booking_id: str):
@@ -397,6 +418,11 @@ async def cancel_booking(booking_id: str):
 
 # ---- landing + SPA fallback ----------------------------------------------------
 
+
 @app.get("/")
 async def index():
-    return {"ok": True, "service": "clinic-booking-api", "docs": "https://clinic-booking-docs.onrender.com"}
+    return {
+        "ok": True,
+        "service": "clinic-booking-api",
+        "docs": "https://clinic-booking-docs.onrender.com",
+    }
