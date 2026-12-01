@@ -133,13 +133,14 @@ PG_LOCAL_PID=""
 PG_LOCAL_LOG="$SCRATCH/pg-local.log"
 
 # Contract-phase isolation state (RC-HYGIENE)
-RC_DB=""                  # per-invocation contract database, <test-db>_rc_<pid>
+RC_DB=""                  # per-invocation contract database, <test-db>_rc_<pid>; assigned once in the phase body
 RC_DB_CREATED=0
 CONTRACT_BLOCKED=0
 SERVER_LOG=""
-PG_LIVENESS=""            # up|down from probe_liveness
-PG_LIVENESS_MSG=""
-PASS_STATUS_A=""; PASS_STATUS_B=""       # ok|blocked|fail
+# Per-invocation verdict state (RC-FIX, gate 1/6): functions never set globals. Probe
+# results and pass verdicts are written to files under .release-work and read back, so
+# there is no hidden channel between a helper and the summary.
+PASS_STATUS_A=""; PASS_STATUS_B=""       # ok|blocked|fail, read from $SCRATCH/pass{A,B}.status
 LIVENESS_PRE_A=""; LIVENESS_POST_A=""; LIVENESS_PRE_B=""; LIVENESS_POST_B=""
 RC_A=""; RC_B=""
 OPID_BOOKINGS=""; OPID_RESET=""
@@ -245,43 +246,108 @@ start_server() {
   [ "$ready" -eq 1 ]
 }
 
-# pg_isready against the per-invocation database; prints the raw result and sets
-# PG_LIVENESS (up|down) plus PG_LIVENESS_MSG for evidence lines.
+# pg_isready against the per-invocation database, recorded under a checkpoint label
+# (preA/postA/preB/postB): $SCRATCH/liveness-<label>.status holds up|down and
+# .liveness-<label>.txt holds the raw output. Exit status is pg_isready's own, so a
+# caller can branch on it; nothing is returned through a global.
 probe_liveness() {
-  PG_LIVENESS_MSG="$(pg_isready -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$RC_DB" -t 10 2>&1)"
-  if [ $? -eq 0 ]; then PG_LIVENESS="up"; else PG_LIVENESS="down"; fi
-  echo "  liveness probe: $PG_LIVENESS_MSG"
+  local label="$1" msg rc
+  msg="$(pg_isready -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$RC_DB" -t 10 2>&1)"
+  rc=$?
+  printf '%s\n' "$msg" > "$SCRATCH/liveness-$label.txt"
+  if [ $rc -eq 0 ]; then printf 'up\n' > "$SCRATCH/liveness-$label.status"; else printf 'down\n' > "$SCRATCH/liveness-$label.status"; fi
+  echo "  liveness probe: $msg"
+  return $rc
+}
+
+# Main-body branch verdict for a pass that never got to run: prints the line and records
+# it in the same place classify_contract_pass / classify_seed write.
+record_blocked() {
+  printf 'pass %s: BLOCKED (%s)\n' "$1" "$2"
+  printf 'blocked\n' > "$SCRATCH/pass$1.status"
 }
 
 # BLOCKED only on the narrow infrastructure signature (server-log match or a failed
 # post-pass pg_isready); everything else with a nonzero exit stays a genuine FAIL.
+# Verdict goes to $SCRATCH/pass<name>.status (no PASS_STATUS global); evidence goes to
+# stdout. The post-pass liveness value and message come from that pass's probe record.
 classify_contract_pass() {
-  local name="$1" rc="$2" log="$3" live="$4" evidence
+  local name="$1" rc="$2" log="$3" live evidence msg
+  live="$(cat "$SCRATCH/liveness-post$name.status" 2>/dev/null)"
+  msg="$(cat "$SCRATCH/liveness-post$name.txt" 2>/dev/null)"
   evidence="$(grep -E "$BLOCKED_SIG" "$log" 2>/dev/null | head -8)"
   if [ "$rc" -eq 0 ] && [ "$live" = "up" ]; then
-    PASS_STATUS="ok"
     echo "pass $name: exit $rc, post-pass liveness up -> ok"
+    printf 'ok\n' > "$SCRATCH/pass$name.status"
   elif [ -n "$evidence" ] || [ "$live" = "down" ]; then
-    PASS_STATUS="blocked"
     echo "pass $name: BLOCKED (infrastructure - not a contract verdict; exit $rc)"
     if [ -n "$evidence" ]; then
       echo "  evidence from $log:"
       printf '%s\n' "$evidence"
     fi
     if [ "$live" = "down" ]; then
-      echo "  evidence: post-pass pg_isready failed: $PG_LIVENESS_MSG"
+      echo "  evidence: post-pass pg_isready failed: $msg"
     fi
+    printf 'blocked\n' > "$SCRATCH/pass$name.status"
   else
-    PASS_STATUS="fail"
     echo "pass $name: FAIL (exit $rc, no infrastructure signature - genuine contract failure)"
+    printf 'fail\n' > "$SCRATCH/pass$name.status"
   fi
+}
+
+# The one database name this invocation owns: <test-db base>_rc_<pid>. Pure - it returns
+# the name on stdout and touches nothing.
+contract_db_name() {
+  printf '%s\n' "${1%_test}_rc_$$"
+}
+
+# Reap orphaned per-invocation databases (gate 11/12, RC-FIX). The EXIT/INT/TERM trap
+# cannot fire on SIGKILL and exit 137 is a routine outcome on this device, so
+# <base>_rc_<pid> databases accumulate unless something sweeps them at start of phase.
+# A name is dropped only when its embedded PID has no /proc entry: a live PID - including
+# this run's own - is always preserved. Inventory and count are printed, never silent.
+sweep_orphan_dbs() {
+  local base="$1" names name pid removed=0 kept=0
+  case "$PG_HOST" in
+    127.0.0.1|localhost|::1) ;;
+    *) echo "orphan sweep: skipped ($PG_HOST is not the loopback scratch cluster)"; return 0 ;;
+  esac
+  if [ "$PG_PORT" != "5433" ] || ! command -v runuser >/dev/null 2>&1; then
+    echo "orphan sweep: skipped (no cluster-admin path to $PG_HOST:$PG_PORT)"
+    return 0
+  fi
+  names="$(runuser -u pgtest -- psql -h "$PG_HOST" -p "$PG_PORT" -d postgres -tAc \
+    "SELECT datname FROM pg_database WHERE datname LIKE '${base}_rc_%' ORDER BY datname" 2>"$SCRATCH/sweep.err")"
+  if [ $? -ne 0 ]; then
+    echo "orphan sweep: could not list ${base}_rc_* on $PG_HOST:$PG_PORT:"
+    cat "$SCRATCH/sweep.err"
+    return 1
+  fi
+  for name in $names; do
+    pid="${name##*_rc_}"
+    case "$pid" in
+      ''|*[!0-9]*) echo "orphan sweep: keeping $name (no PID in the name to check)"; kept=$((kept+1)); continue ;;
+    esac
+    if [ "$pid" = "$$" ] || [ -d "/proc/$pid" ]; then
+      echo "orphan sweep: keeping $name (pid $pid is alive)"
+      kept=$((kept+1))
+    elif runuser -u pgtest -- dropdb -h "$PG_HOST" -p "$PG_PORT" "$name" 2>>"$SCRATCH/sweep.err"; then
+      echo "orphan sweep: dropped $name (pid $pid is not alive)"
+      removed=$((removed+1))
+    else
+      echo "orphan sweep: could not drop $name (pid $pid is not alive)"
+    fi
+  done
+  echo "orphan sweep: $removed removed, $kept preserved among ${base}_rc_* on $PG_HOST:$PG_PORT"
+  return 0
 }
 
 # Per-invocation scratch database on the loopback scratch cluster, through the
 # cluster-admin path (the same runuser -u pgtest path pg-local.sh's ensure_db uses).
 # The clinic role has no CREATEDB privilege, so the admin path is the only correct one.
+# The name is a parameter (from contract_db_name), not a side effect of this function.
 provision_contract_db() {
-  RC_DB="${PG_DB%_test}_rc_$$"
+  local name="$1"
   case "$PG_HOST" in
     127.0.0.1|localhost|::1) ;;
     *) echo "  isolation: cannot administer $PG_HOST - the contract phase only supports the loopback scratch cluster"; return 1 ;;
@@ -290,14 +356,14 @@ provision_contract_db() {
     echo "  isolation: cannot administer the cluster at $PG_HOST:$PG_PORT through the scratch cluster-admin path"
     return 1
   fi
-  if runuser -u pgtest -- createdb -h "$PG_HOST" -p "$PG_PORT" -O "$PG_USER" "$RC_DB" 2>"$SCRATCH/createdb.err"; then
+  if runuser -u pgtest -- createdb -h "$PG_HOST" -p "$PG_PORT" -O "$PG_USER" "$name" 2>"$SCRATCH/createdb.err"; then
     RC_DB_CREATED=1
-    echo "  isolation: created per-invocation contract database $RC_DB (this PID only; a shared scratch database is never used)"
+    echo "  isolation: created per-invocation contract database $name (this PID only; a shared scratch database is never used)"
     runuser -u pgtest -- psql -h "$PG_HOST" -p "$PG_PORT" -d postgres -tAc \
-      "SELECT '  cluster listing confirms: ' || datname FROM pg_database WHERE datname = '$RC_DB'"
+      "SELECT '  cluster listing confirms: ' || datname FROM pg_database WHERE datname = '$name'"
     return 0
   fi
-  echo "  isolation: createdb $RC_DB failed:"
+  echo "  isolation: createdb $name failed:"
   cat "$SCRATCH/createdb.err"
   return 1
 }
@@ -305,17 +371,47 @@ provision_contract_db() {
 # Seed through the app's own POST /reset (no SQL in the harness): two future slots,
 # so pass B has a meaningful POST /bookings target on a database that starts empty.
 seed_contract_db() {
-  local start end payload
+  local start end payload http_code url
   start="$(date -u -d '+1 day' +'%Y-%m-%dT%H:%M:%SZ')"
   end="$(date -u -d '+2 days' +'%Y-%m-%dT%H:%M:%SZ')"
   payload="{\"slots\":[{\"id\":\"rc-s1\",\"provider\":\"Dr Alaba\",\"start\":\"$start\",\"end\":\"$end\"},{\"id\":\"rc-s2\",\"provider\":\"Dr Bello\",\"start\":\"$start\",\"end\":\"$end\"}]}"
-  if curl -sf -X POST "http://127.0.0.1:$PORT/reset" -H "X-API-Key: $API_KEY" \
-       -H 'Content-Type: application/json' -d "$payload" >/dev/null; then
-    echo "  seed: POST /reset planted 2 future slots in $RC_DB"
-    return 0
-  fi
-  echo "  seed: POST /reset against $RC_DB failed - the phase cannot run meaningfully"
-  return 1
+  url="http://127.0.0.1:$PORT/reset"
+  http_code="$(curl -sS -o "$SCRATCH/seed-body.json" -w '%{http_code}' -X POST \
+    "$url" -H "X-API-Key: $API_KEY" \
+    -H 'Content-Type: application/json' -d "$payload" 2>"$SCRATCH/seed-curl.err")"
+  case "$http_code" in
+    200|201|202|204)
+      printf 'seeded\n' > "$SCRATCH/seed.status"
+      echo "  seed: POST /reset planted 2 future slots in $RC_DB"
+      return 0 ;;
+    ''|000)
+      printf 'transport\n' > "$SCRATCH/seed.status"
+      echo "  seed: POST /reset produced no HTTP response from $url (connection failed)"
+      echo "  evidence: $(head -3 "$SCRATCH/seed-curl.err" 2>/dev/null)"
+      return 1 ;;
+    *)
+      printf 'http\n' > "$SCRATCH/seed.status"
+      echo "  seed: POST /reset answered HTTP $http_code - the server replied, so this is an application failure, not infrastructure"
+      echo "  evidence: HTTP $http_code response body:"
+      head -c 1200 "$SCRATCH/seed-body.json" 2>/dev/null
+      echo ""
+      return 2 ;;
+  esac
+}
+
+# Map the recorded seeding outcome onto a pass verdict (WARN 2, gate 8): the application
+# answered an HTTP status -> FAIL (a real defect, so no re-run loop); no answer at all ->
+# BLOCKED infrastructure. One parameter: the classification is read from the seed record,
+# never from an exit code the caller cannot see past a negated condition.
+classify_seed() {
+  case "$(cat "$SCRATCH/seed.status" 2>/dev/null)" in
+    http)
+      echo "pass $1: FAIL (POST /reset answered an HTTP status - application defect, not infrastructure; not a re-run case)"
+      printf 'fail\n' > "$SCRATCH/pass$1.status" ;;
+    *)
+      echo "pass $1: BLOCKED (POST /reset gave no HTTP response - infrastructure)"
+      printf 'blocked\n' > "$SCRATCH/pass$1.status" ;;
+  esac
 }
 
 # Scratch Postgres: probe first, and only start the workspace cluster if it is
@@ -366,6 +462,7 @@ if want contract; then
     R_CONTRACT="BLOCKED (test DSN refused: $DSN_NOTE) - re-run required"
     CONTRACT_BLOCKED=1
   else
+    RC_DB="$(contract_db_name "$PG_DB")"
     if [ -n "$DSN_NOTE" ]; then echo "dsn note: $DSN_NOTE"; fi
     pg_isready -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -t 10
     if [ $? -ne 0 ]; then
@@ -374,7 +471,10 @@ if want contract; then
     elif [ ! -x "$ST_BIN" ]; then
       R_CONTRACT="BLOCKED (schemathesis not installed in $PYVENV) - re-run required"
       CONTRACT_BLOCKED=1
-    elif ! provision_contract_db; then
+    elif ! sweep_orphan_dbs "${PG_DB%_test}"; then
+      R_CONTRACT="BLOCKED (could not sweep orphaned per-invocation databases on the scratch cluster) - re-run required"
+      CONTRACT_BLOCKED=1
+    elif ! provision_contract_db "$RC_DB"; then
       R_CONTRACT="BLOCKED (could not provision the per-invocation contract database; the contract phase never falls back to a shared scratch database) - re-run required"
       CONTRACT_BLOCKED=1
     else
@@ -406,18 +506,15 @@ PY
 
       # ---- pass A: its own server, its own log, pg_isready before and after ----
       echo "pass A liveness:"
-      probe_liveness
-      LIVENESS_PRE_A="$PG_LIVENESS"
+      probe_liveness preA
+      LIVENESS_PRE_A="$(cat "$SCRATCH/liveness-preA.status")"
       if [ "$LIVENESS_PRE_A" = "down" ]; then
-        PASS_STATUS_A="blocked"
-        echo "pass A BLOCKED: pre-pass pg_isready failed (infrastructure)"
+        record_blocked A "pre-pass pg_isready failed (infrastructure)"
       elif ! start_server "$SCRATCH/uvicorn-passA.log"; then
-        PASS_STATUS_A="blocked"
-        echo "pass A BLOCKED: uvicorn did not serve /openapi.json - see $SCRATCH/uvicorn-passA.log"
+        record_blocked A "uvicorn did not serve /openapi.json - see $SCRATCH/uvicorn-passA.log"
         tail -20 "$SCRATCH/uvicorn-passA.log"
       elif ! seed_contract_db; then
-        PASS_STATUS_A="blocked"
-        echo "pass A BLOCKED: could not seed $RC_DB via POST /reset (infrastructure)"
+        classify_seed A
       else
         # FastAPI derives operationIds from the handler name and the path
         # (create_booking_bookings_post, reset_reset_post). They are read from the
@@ -476,30 +573,25 @@ PY
           "${ST_EXCLUDE_A[@]}" \
           --report-dir "$ST_REPORT/strict" --report json
         RC_A=$?
-        probe_liveness
-        LIVENESS_POST_A="$PG_LIVENESS"
-        classify_contract_pass A "$RC_A" "$SCRATCH/uvicorn-passA.log" "$LIVENESS_POST_A"
-        PASS_STATUS_A="$PASS_STATUS"
+        probe_liveness postA
+        LIVENESS_POST_A="$(cat "$SCRATCH/liveness-postA.status")"
+        classify_contract_pass A "$RC_A" "$SCRATCH/uvicorn-passA.log"
       fi
       stop_server
 
       # ---- pass B: a second server, a second log, pg_isready before and after ----
       echo "pass B liveness:"
-      probe_liveness
-      LIVENESS_PRE_B="$PG_LIVENESS"
+      probe_liveness preB
+      LIVENESS_PRE_B="$(cat "$SCRATCH/liveness-preB.status")"
       if [ -z "$OPID_BOOKINGS" ]; then
-        PASS_STATUS_B="blocked"
-        echo "pass B BLOCKED: could not resolve the POST /bookings operationId, so pass B cannot be scoped to one operation"
+        record_blocked B "could not resolve the POST /bookings operationId, so pass B cannot be scoped to one operation (pass A never reached the OpenAPI document)"
       elif [ "$LIVENESS_PRE_B" = "down" ]; then
-        PASS_STATUS_B="blocked"
-        echo "pass B BLOCKED: pre-pass pg_isready failed (infrastructure)"
+        record_blocked B "pre-pass pg_isready failed (infrastructure)"
       elif ! start_server "$SCRATCH/uvicorn-passB.log"; then
-        PASS_STATUS_B="blocked"
-        echo "pass B BLOCKED: uvicorn did not serve /openapi.json - see $SCRATCH/uvicorn-passB.log"
+        record_blocked B "uvicorn did not serve /openapi.json - see $SCRATCH/uvicorn-passB.log"
         tail -20 "$SCRATCH/uvicorn-passB.log"
       elif ! seed_contract_db; then
-        PASS_STATUS_B="blocked"
-        echo "pass B BLOCKED: could not seed $RC_DB via POST /reset (infrastructure)"
+        classify_seed B
       else
         echo "pass B (POST /bookings only, full check set: 429 is documented, so status_code_conformance applies):"
         timeout $(( CONTRACT_BUDGET + 30 )) "$ST_BIN" "${ST_COMMON[@]}" \
@@ -508,14 +600,16 @@ PY
           --include-operation-id "$OPID_BOOKINGS" \
           --report-dir "$ST_REPORT/bookings" --report json
         RC_B=$?
-        probe_liveness
-        LIVENESS_POST_B="$PG_LIVENESS"
-        classify_contract_pass B "$RC_B" "$SCRATCH/uvicorn-passB.log" "$LIVENESS_POST_B"
-        PASS_STATUS_B="$PASS_STATUS"
+        probe_liveness postB
+        LIVENESS_POST_B="$(cat "$SCRATCH/liveness-postB.status")"
+        classify_contract_pass B "$RC_B" "$SCRATCH/uvicorn-passB.log"
       fi
 
-      # Aggregation: a BLOCKED is never a pass and never a FAIL verdict either - it
-      # carries its own exit semantics (3) and a re-run instruction.
+      # Aggregation reads the verdict files, which are now the only place a pass verdict
+      # lives. A BLOCKED is never a pass and never a FAIL verdict either - it carries its
+      # own exit semantics (3) and a re-run instruction.
+      PASS_STATUS_A="$(cat "$SCRATCH/passA.status" 2>/dev/null)"
+      PASS_STATUS_B="$(cat "$SCRATCH/passB.status" 2>/dev/null)"
       if [ "$PASS_STATUS_A" = "blocked" ] || [ "$PASS_STATUS_B" = "blocked" ]; then CONTRACT_BLOCKED=1; fi
       if [ "$PASS_STATUS_A" = "fail" ] || [ "$PASS_STATUS_B" = "fail" ]; then OVERALL=1; fi
       R_CONTRACT="pass A exit ${RC_A:--} ($PASS_STATUS_A), pass B exit ${RC_B:--} ($PASS_STATUS_B) (POST /reset excluded: destroys state; POST /bookings: full conformance, 429 documented); liveness preA=${LIVENESS_PRE_A:--} postA=${LIVENESS_POST_A:--} preB=${LIVENESS_PRE_B:--} postB=${LIVENESS_POST_B:--}; database $RC_DB (per-invocation, dropped at cleanup); logs $SCRATCH/uvicorn-passA.log and $SCRATCH/uvicorn-passB.log"
