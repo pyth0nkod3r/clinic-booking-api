@@ -159,6 +159,49 @@ CONTRACT_BUDGET=60
 MAX_EXAMPLES_A=10                      # RC-BOUNDED on-device bound: coverage comes from the
 MAX_EXAMPLES_B=10                      # terminating examples+coverage phases, not from time
 CONTRACT_PHASES="examples,coverage"    # --deep-contract adds the open-ended fuzzing phase
+
+# DECLARED PER-PASS COVERAGE FLOORS (RC-GATE-HONEST: gate 11 verdict validity + gate 8
+# honesty). A PASS must say WHAT IT TOUCHED, not only that it finished without a
+# violation. These floors are evaluated from data the gate ALREADY computes - the uvicorn
+# access log of that pass's own scratch server (status codes and distinct
+# (method, path, status) tuples) - and enforced in the script: a pass that completes
+# cleanly but does not meet its floor is FAIL (incomplete: coverage floor unmet), never
+# PASS. Nothing here invents coverage: an unreadable access log certifies nothing.
+#
+# Pass A - the read surface: every operation except POST /reset and POST /bookings.
+#   FLOOR_A_CODES="200 400 404 405"
+#     200  a documented read genuinely answered (GET /slots, GET a booking)
+#     404  an unknown id/slot is refused, never invented
+#     405  the method guard answers a wrong method on a real path
+#     400  a malformed path/query parameter is refused
+#   FLOOR_A_TUPLES=6  at least 6 distinct (method, path, status) combinations, so a wall
+#     of 405 probes against one path cannot pass as coverage of the read surface.
+#   Today pass A meets this floor (200/400/404/405 all observed): the read surface really
+#   is exercised. It says nothing at all about the write path.
+#
+# Pass B - POST /bookings, documented status surface 201/400/404/409/422/429.
+#   FLOOR_B_CODES="201 409 422"
+#     201  a booking can be created AND its 2xx body passes response_schema_conformance
+#     409  the duplicate/conflict rule answers
+#     422  an invalid body is refused by the schema
+#     These three are the entire point of the write path. They are currently UNREACHABLE
+#     on this device: Schemathesis' coverage phase reports "Missing test data" for
+#     POST /bookings, so pass B only ever answers GET-shaped probes (200/400/404/405).
+#     Valid seeded booking payloads (OpenAPI examples or a generation hook) belong to the
+#     payload-seeding unit - an api/ + fixtures change that is OFF LIMITS here. Until that
+#     unit lands, pass B CANNOT meet this floor, and the honest default verdict of this
+#     gate is FAIL (incomplete: coverage floor unmet), exit 1 - not PASS. A floor lowered
+#     to what the shallow run happens to reach would only re-license the shallow PASS.
+#   429 is observed and printed but deliberately NOT floored in the contract phase:
+#     provoking it needs more than five attempts for one email inside a rolling 60 s and
+#     pass B runs with --rate-limit auto, which then sleeps out every Retry-After inside
+#     the budget. The limiter's 429 + Retry-After behaviour is asserted in the fast gate
+#     (tests/test_booking_flows.py, run unchanged in phase 1), so it is covered - just
+#     not by this phase.
+FLOOR_A_CODES="200 400 404 405"
+FLOOR_A_TUPLES=6
+FLOOR_B_CODES="201 409 422"
+FLOOR_B_TUPLES=3
 MUTATION_BUDGET=420
 MUT_CHILDREN=3
 MUT_SCORE=90
@@ -327,16 +370,46 @@ read_verdict() {
 # runs with no parseable report, and a missing report never certifies completion. The tee'd
 # uvicorn log carries no such marker (verified:
 # no time-limit string appears in any run log), so none is invented for it.
+# gate 11 (RC-GATE-HONEST, critic finding 2): a pass's report directory belongs to that
+# pass and to this invocation only. It is cleared at that pass's entry, and the gate plants
+# .pass-start afterwards. The classifier accepts a completion report only when its mtime is
+# strictly later than that marker, so neither a report left by an earlier run nor a
+# hand-written {"stop_reason":"completed"} planted before the run can certify a pass.
+reset_report_dir() {
+  local sub="$1"
+  local dir="$ST_REPORT/$sub"
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  printf '%s\n' "$(date +%s)" > "$dir/.pass-start"
+  echo "evidence: cleared $dir and planted .pass-start (only a report this invocation writes after this marker can certify pass $sub)"
+}
+
 classify_contract_pass() {
   local name="$1" rc="$2" log="$3" elapsed="$4" live evidence msg sub report stop_reason running_time truncated evidence_kind
+  local fresh clock_only report_mtime marker_mtime coverage
   live="$(cat "$SCRATCH/liveness-post$name.status" 2>/dev/null)"
   msg="$(cat "$SCRATCH/liveness-post$name.txt" 2>/dev/null)"
   evidence="$(grep -E "$BLOCKED_SIG" "$log" 2>/dev/null | head -8)"
-  # This pass's own report: newest JSON in the report dir this invocation wrote for it.
+  # This pass's own report - and only a report THIS invocation produced (RC-GATE-HONEST,
+  # critic finding 2). reset_report_dir cleared $ST_REPORT/$sub at this pass's entry and planted
+  # .pass-start; a candidate report is evidence only if its mtime is strictly later than that
+  # marker. A stale report from an earlier run, or a hand-written completed report planted before
+  # the run, is refused outright: it certifies nothing, and the wall clock may then only REFUSE a
+  # pass (never certify one).
   case "$name" in A) sub="strict" ;; *) sub="bookings" ;; esac
   report="$(ls -1t "$ST_REPORT/$sub"/*.json 2>/dev/null | head -1)"
-  stop_reason=""; running_time=""
+  stop_reason=""; running_time=""; fresh=""
   if [ -n "$report" ]; then
+    report_mtime="$(stat -c %Y "$report" 2>/dev/null)"
+    marker_mtime="$(stat -c %Y "$ST_REPORT/$sub/.pass-start" 2>/dev/null)"
+    if [ -n "$report_mtime" ] && [ -n "$marker_mtime" ] && [ "$report_mtime" -gt "$marker_mtime" ]; then
+      fresh="yes"
+    else
+      fresh="no"
+      echo "pass $name: evidence refused - $report (mtime ${report_mtime:-unknown}) is not strictly newer than this pass's .pass-start marker (${marker_mtime:-marker absent}): this invocation did not produce it, so it cannot certify completion"
+    fi
+  fi
+  if [ "$fresh" = "yes" ]; then
     stop_reason="$(sed -n 's/.*"stop_reason":[[:space:]]*"\([a-z_]*\)".*/\1/p' "$report" | head -1)"
     running_time="$(sed -n 's/.*"running_time":[[:space:]]*\([0-9.]*\).*/\1/p' "$report" | head -1)"
   fi
@@ -346,10 +419,16 @@ classify_contract_pass() {
   # when the report is missing or unparseable does the wall clock decide - and only to refuse.
   truncated=0
   evidence_kind=""
+  clock_only=0
   case "$stop_reason" in
-    completed|failure_limit) evidence_kind="authoritative: report stop_reason=$stop_reason" ;;
+    completed|failure_limit) evidence_kind="authoritative: report stop_reason=$stop_reason (produced by this invocation)" ;;
     max_time) truncated=1; evidence_kind="authoritative: report stop_reason=max_time" ;;
-    *) evidence_kind="no parseable report - wall-clock fallback (refusal only)"
+    *) clock_only=1
+       if [ -n "$report" ]; then
+         evidence_kind="no report from this invocation (candidate refused) - wall-clock fallback (refusal only)"
+       else
+         evidence_kind="no parseable report - wall-clock fallback (refusal only)"
+       fi
        if [ -n "$elapsed" ] && [ "$elapsed" -ge "$CONTRACT_BUDGET" ]; then truncated=1; fi ;;
   esac
   if [ "$rc" -eq 0 ] && [ "$truncated" -eq 1 ]; then
@@ -358,15 +437,26 @@ classify_contract_pass() {
     echo "pass $name: FAIL (incomplete: exit $rc after ${elapsed}s wall against the ${CONTRACT_BUDGET}s pass budget, schemathesis stop_reason=${stop_reason:-unknown} running_time=${running_time:-?}s from $report - an unfinished contract pass proves nothing about the contract; this is NOT a verdict that the contract was violated; raise --contract-budget or lower --max-examples and re-run)"
     printf 'fail\n' > "$SCRATCH/pass$name.status"
   elif [ "$rc" -eq 0 ] && [ "$live" = "up" ]; then
-    if [ "$evidence_kind" = "no parseable report - wall-clock fallback (refusal only)" ]; then
+    if [ "$clock_only" -eq 1 ]; then
       echo "pass $name: completeness evidence: ${elapsed}s wall < ${CONTRACT_BUDGET}s budget (${evidence_kind}; stop_reason=${stop_reason:-unknown})"
     elif [ -n "$elapsed" ] && [ "$elapsed" -ge "$CONTRACT_BUDGET" ]; then
       echo "pass $name: completeness evidence: $evidence_kind, running_time=${running_time:-?}s inside the ${CONTRACT_BUDGET}s --max-time; wall clock ${elapsed}s exceeds the budget only by the schemathesis overhead outside --max-time (evidence outranks the clock)"
     else
       echo "pass $name: completeness evidence: $evidence_kind, running_time=${running_time:-?}s, wall ${elapsed}s < ${CONTRACT_BUDGET}s budget (from $report)"
     fi
-    echo "pass $name: exit $rc, post-pass liveness up -> ok"
-    printf 'ok\n' > "$SCRATCH/pass$name.status"
+    # RC-GATE-HONEST (critic blocker): finishing cleanly is not a contract verdict. ok is
+    # allowed only on a coverage record of "met" - every declared floor code observed in THIS
+    # pass's own access log plus the tuple minimum - as printed by print_pass_coverage, which
+    # runs before this classifier. "unmet" or an unrecorded coverage file can never certify a
+    # pass, so the shallow run reports FAIL, not PASS.
+    coverage="$(cat "$SCRATCH/coverage$name.status" 2>/dev/null)"
+    if [ "$coverage" != "met" ]; then
+      echo "pass $name: FAIL (incomplete: coverage floor ${coverage:-UNRECORDED} - $(cat "$SCRATCH/coverage-detail$name.txt" 2>/dev/null); a pass that completed but never answered the status codes this app documents at this operation certifies nothing about the contract. This is NOT a verdict that the contract was violated: it is the missing-payload gap, and this gate stays red on pass B until the payload-seeding unit supplies valid POST /bookings data)"
+      printf 'fail\n' > "$SCRATCH/pass$name.status"
+    else
+      echo "pass $name: exit $rc, post-pass liveness up, declared coverage floor met -> ok"
+      printf 'ok\n' > "$SCRATCH/pass$name.status"
+    fi
   elif [ -n "$evidence" ] || [ "$live" = "down" ]; then
     echo "pass $name: BLOCKED (infrastructure - not a contract verdict; exit $rc)"
     if [ -n "$evidence" ]; then
@@ -397,16 +487,56 @@ classify_contract_pass() {
 # prints unknown. (Schemathesis 4.x's JSON report is a per-operation summary carrying no
 # per-response status codes, so the access log is the honest source for status coverage.)
 print_pass_coverage() {
-  local name="$1" stlog="$2" uviolog="$3" cases codes schema
+  # RC-BOUNDED (critic ruling) + RC-GATE-HONEST (critic findings 3 and 4): report what this
+  # bounded pass ACTUALLY exercised, then evaluate its declared coverage floor and record the
+  # outcome in $SCRATCH/coverage<name>.status (met|unmet) for the classifier. Raw case counts
+  # are kept, but a distinct (method, path, status) tuple count is printed beside them so that
+  # 37 cases of which 26 are 405 method probes cannot read as depth. "no failures recorded"
+  # becomes a positive count of responses that actually went through the active check set:
+  # absence of a failure string is not evidence, N validated responses is. Everything is read
+  # from the two logs this pass produced; anything unreadable prints unknown and certifies
+  # nothing. Three parameters, one job: measure, report, record.
+  local name="$1" stlog="$2" uviolog="$3" cases codes tuples tuples_raw validated schema
+  local floor_codes floor_tuples observed missing code out
+  case "$name" in
+    A) floor_codes="$FLOOR_A_CODES"; floor_tuples="$FLOOR_A_TUPLES" ;;
+    *) floor_codes="$FLOOR_B_CODES"; floor_tuples="$FLOOR_B_TUPLES" ;;
+  esac
   cases="$(grep -oE '[0-9]+ generated, [0-9]+ passed' "$stlog" 2>/dev/null | tail -1)"
-  codes="$(grep -oE 'HTTP/1\.1\" [0-9]{3}' "$uviolog" 2>/dev/null | awk '{print $NF}' | sort | uniq -c | awk '{printf "%s x%s ", $2, $1}')"
+  codes="$(grep -oE 'HTTP/1\.1" [0-9]{3}' "$uviolog" 2>/dev/null | awk '{print $NF}' | sort | uniq -c | awk '{printf "%s x%s ", $2, $1}')"
+  observed="$(grep -oE 'HTTP/1\.1" [0-9]{3}' "$uviolog" 2>/dev/null | awk '{print $NF}' | sort -u | tr '\n' ' ')"
+  validated="$(grep -cE 'HTTP/1\.1" [0-9]{3}' "$uviolog" 2>/dev/null)"
+  tuples_raw="$(grep -oE '"[A-Z]+ [^"]* HTTP/1\.1" [0-9]{3}' "$uviolog" 2>/dev/null | sort -u)"
+  tuples="$(printf '%s' "$tuples_raw" | grep -c .)"
   if [ -z "$codes" ]; then codes="unknown (no access-log lines readable in $uviolog)"; fi
   if grep -qiE 'Failed Checks|failed validation' "$stlog" 2>/dev/null; then
-    schema="schema conformance: failures recorded (see $stlog)"
+    schema="contract check failures RECORDED (see $stlog)"
   else
-    schema="schema conformance: no failures recorded (response_schema_conformance active on every response)"
+    schema="contract check failures recorded: 0"
   fi
-  echo "pass $name coverage: cases ${cases:-unknown}; status codes observed in the uvicorn access log: $codes; $schema"
+  missing=""
+  for code in $floor_codes; do
+    case " $observed " in
+      *" $code "*) ;;
+      *) missing="$missing $code" ;;
+    esac
+  done
+  if [ "${tuples:-0}" -lt "$floor_tuples" ]; then
+    missing="$missing tuples(${tuples:-0}<${floor_tuples})"
+  fi
+  if [ -z "$observed" ]; then
+    out="UNRECORDED: this pass's access log yielded no response lines, so no coverage can be certified (looked in $uviolog)"
+    printf 'unmet\n' > "$SCRATCH/coverage$name.status"
+  elif [ -n "$missing" ]; then
+    out="UNMET: absent documented code(s):${missing}; floor for pass $name is codes [$floor_codes] plus at least $floor_tuples distinct (method, path, status) tuples"
+    printf 'unmet\n' > "$SCRATCH/coverage$name.status"
+  else
+    out="MET: all of [$floor_codes] observed and ${tuples} distinct tuples >= $floor_tuples"
+    printf 'met\n' > "$SCRATCH/coverage$name.status"
+  fi
+  echo "pass $name coverage: raw cases ${cases:-unknown}; distinct (method, path, status) combinations actually exercised: ${tuples:-unknown}; status codes observed in this pass's uvicorn access log: $codes; responses served and run through the active check set (status_code + content_type + response_schema conformance): ${validated:-unknown}; $schema"
+  echo "pass $name coverage floor: $out"
+  printf '%s\n' "$out" > "$SCRATCH/coverage-detail$name.txt"
 }
 
 # The one database name this invocation owns: <test-db base>_rc_<pid>. Pure - it returns
@@ -582,8 +712,8 @@ if want contract; then
   # by a previous run can never be read as this run's verdict. Only these records are
   # removed - the directory and unrelated artifacts (logs, reports) survive.
   mkdir -p "$SCRATCH"
-  rm -f "$SCRATCH"/passA.status "$SCRATCH"/passB.status "$SCRATCH"/liveness-*.status "$SCRATCH"/seed.status
-  echo "state: cleared this phase's verdict/liveness/seed records in $SCRATCH (previous runs' records are never read as this run's verdicts)"
+  rm -f "$SCRATCH"/passA.status "$SCRATCH"/passB.status "$SCRATCH"/liveness-*.status "$SCRATCH"/seed.status "$SCRATCH"/coverageA.status "$SCRATCH"/coverageB.status "$SCRATCH"/coverage-detailA.txt "$SCRATCH"/coverage-detailB.txt
+  echo "state: cleared this phase's verdict/liveness/seed/coverage records in $SCRATCH (previous runs' records are never read as this run's verdicts)"
 
   DSN_FIELDS="$(uv run --no-sync python tests/dsn_env.py)"
   IFS=$'\x1f' read -r DSN_STATE PG_HOST PG_PORT PG_DB PG_USER PG_SOCK DSN_NOTE <<< "$DSN_FIELDS"
@@ -696,6 +826,7 @@ PY
         [ -n "$OPID_BOOKINGS" ] && ST_EXCLUDE_A+=(--exclude-operation-id "$OPID_BOOKINGS")
 
         echo "pass A (strict, all operations except POST /reset and POST /bookings):"
+        reset_report_dir strict   # gate 11 (RC-GATE-HONEST): this pass's report tree starts empty, marker planted for provenance
         T_A0=$(date +%s)   # per-pass wall clock (RC-COMPLETE): measured for THIS pass only,
         timeout $(( CONTRACT_BUDGET + 30 )) "$ST_BIN" "${ST_COMMON[@]}" \
           --max-examples "$MAX_EXAMPLES_A" --max-failures 10 \
@@ -706,8 +837,9 @@ PY
         ELAPSED_A=$(( $(date +%s) - T_A0 ))   # never a phase-level timer
         probe_liveness postA
         LIVENESS_POST_A="$(cat "$SCRATCH/liveness-postA.status")"
-        classify_contract_pass A "$RC_A" "$SCRATCH/uvicorn-passA.log" "$ELAPSED_A"
+        # coverage first (RC-GATE-HONEST): the classifier needs this pass's coverage record
         print_pass_coverage A "$SCRATCH/schemathesis-passA.log" "$SCRATCH/uvicorn-passA.log"
+        classify_contract_pass A "$RC_A" "$SCRATCH/uvicorn-passA.log" "$ELAPSED_A"
       fi
       stop_server
 
@@ -726,6 +858,7 @@ PY
         classify_seed B
       else
         echo "pass B (POST /bookings only, full check set: 429 is documented, so status_code_conformance applies):"
+        reset_report_dir bookings   # gate 11 (RC-GATE-HONEST): this pass's report tree starts empty, marker planted for provenance
         T_B0=$(date +%s)   # per-pass wall clock (RC-COMPLETE) for THIS pass only
         timeout $(( CONTRACT_BUDGET + 30 )) "$ST_BIN" "${ST_COMMON[@]}" \
           --max-examples "$MAX_EXAMPLES_B" --max-failures 5 \
@@ -736,8 +869,9 @@ PY
         ELAPSED_B=$(( $(date +%s) - T_B0 ))   # never a phase-level timer
         probe_liveness postB
         LIVENESS_POST_B="$(cat "$SCRATCH/liveness-postB.status")"
-        classify_contract_pass B "$RC_B" "$SCRATCH/uvicorn-passB.log" "$ELAPSED_B"
+        # coverage first (RC-GATE-HONEST): the classifier needs this pass's coverage record
         print_pass_coverage B "$SCRATCH/schemathesis-passB.log" "$SCRATCH/uvicorn-passB.log"
+        classify_contract_pass B "$RC_B" "$SCRATCH/uvicorn-passB.log" "$ELAPSED_B"
       fi
 
       # Aggregation reads the verdict files, which are now the only place a pass verdict
@@ -747,7 +881,7 @@ PY
       PASS_STATUS_B="$(read_verdict B)"
       if [ "$PASS_STATUS_A" = "blocked" ] || [ "$PASS_STATUS_B" = "blocked" ]; then CONTRACT_BLOCKED=1; fi
       if [ "$PASS_STATUS_A" = "fail" ] || [ "$PASS_STATUS_B" = "fail" ]; then OVERALL=1; fi
-      R_CONTRACT="pass A exit ${RC_A:--} ($PASS_STATUS_A), pass B exit ${RC_B:--} ($PASS_STATUS_B) (POST /reset excluded: destroys state; POST /bookings: full conformance, 429 documented); liveness preA=${LIVENESS_PRE_A:--} postA=${LIVENESS_POST_A:--} preB=${LIVENESS_PRE_B:--} postB=${LIVENESS_POST_B:--}; completeness A=${ELAPSED_A:--}s B=${ELAPSED_B:--}s vs budget ${CONTRACT_BUDGET}s (evidence first: authoritative stop_reason from each pass's own report; wall clock is a refusal-only fallback when no parseable report exists); database $RC_DB (per-invocation, dropped at cleanup); logs $SCRATCH/uvicorn-passA.log and $SCRATCH/uvicorn-passB.log"
+      R_CONTRACT="pass A exit ${RC_A:--} ($PASS_STATUS_A), pass B exit ${RC_B:--} ($PASS_STATUS_B) (POST /reset excluded: destroys state; POST /bookings: full conformance, 429 documented); liveness preA=${LIVENESS_PRE_A:--} postA=${LIVENESS_POST_A:--} preB=${LIVENESS_PRE_B:--} postB=${LIVENESS_POST_B:--}; completeness A=${ELAPSED_A:--}s B=${ELAPSED_B:--}s vs budget ${CONTRACT_BUDGET}s (evidence first: authoritative stop_reason from each pass's own report; wall clock is a refusal-only fallback when no parseable report exists); database $RC_DB (per-invocation, dropped at cleanup); logs $SCRATCH/uvicorn-passA.log and $SCRATCH/uvicorn-passB.log; declared coverage floors (see the top of this script): pass A [${FLOOR_A_CODES}] tuples>=${FLOOR_A_TUPLES} -> $(cat "$SCRATCH/coverageA.status" 2>/dev/null || echo UNRECORDED), pass B [${FLOOR_B_CODES}] tuples>=${FLOOR_B_TUPLES} -> $(cat "$SCRATCH/coverageB.status" 2>/dev/null || echo UNRECORDED)"
       if [ "$CONTRACT_BLOCKED" -eq 1 ]; then
         R_CONTRACT="BLOCKED - infrastructure failure during the contract phase (evidence printed above); re-run required, a BLOCKED is not a pass: $R_CONTRACT"
       fi
