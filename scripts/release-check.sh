@@ -141,6 +141,8 @@ SERVER_LOG=""
 # results and pass verdicts are written to files under .release-work and read back, so
 # there is no hidden channel between a helper and the summary.
 PASS_STATUS_A=""; PASS_STATUS_B=""       # ok|blocked|fail, read from $SCRATCH/pass{A,B}.status
+ELAPSED_A=""; ELAPSED_B=""               # per-pass wall clock (RC-COMPLETE); empty when a
+                                        # pass never ran (blocked/seed), so no fake evidence
 LIVENESS_PRE_A=""; LIVENESS_POST_A=""; LIVENESS_PRE_B=""; LIVENESS_POST_B=""
 RC_A=""; RC_B=""
 OPID_BOOKINGS=""; OPID_RESET=""
@@ -287,12 +289,41 @@ read_verdict() {
   return 1
 }
 
+# RC-COMPLETE (critic RC-FIX2 finding 1): rc 0 alone is NOT completeness. Schemathesis
+# self-terminates inside --max-time and exits 0 with an ordinary summary, so a truncated
+# pass is indistinguishable from a finished one by exit code (evidence: a --contract-budget
+# 5 run ended 5.01-5.02s per pass, exit 0, and reported PASS). The completeness rule is
+# per-pass wall clock: elapsed >= CONTRACT_BUDGET => FAIL (incomplete), regardless of rc.
+# Completeness marker that WAS observed in both states (measured from the JSON reports this
+# script itself writes, .release-work/schemathesis-report/<pass>/json-*.json): schemathesis
+# records "stop_reason": "max_time" on every run cut off by --max-time, and "completed" /
+# "failure_limit" on runs that stopped for a real reason. "complete" is not usable - it is
+# true even at the cap. So the rule is: truncated if wall clock >= budget OR the pass's own
+# report says stop_reason=max_time. The tee'd uvicorn log carries no such marker (verified:
+# no time-limit string appears in any run log), so none is invented for it.
 classify_contract_pass() {
-  local name="$1" rc="$2" log="$3" live evidence msg
+  local name="$1" rc="$2" log="$3" elapsed="$4" live evidence msg sub report stop_reason running_time truncated
   live="$(cat "$SCRATCH/liveness-post$name.status" 2>/dev/null)"
   msg="$(cat "$SCRATCH/liveness-post$name.txt" 2>/dev/null)"
   evidence="$(grep -E "$BLOCKED_SIG" "$log" 2>/dev/null | head -8)"
-  if [ "$rc" -eq 0 ] && [ "$live" = "up" ]; then
+  # This pass's own report: newest JSON in the report dir this invocation wrote for it.
+  case "$name" in A) sub="strict" ;; *) sub="bookings" ;; esac
+  report="$(ls -1t "$ST_REPORT/$sub"/*.json 2>/dev/null | head -1)"
+  stop_reason=""; running_time=""
+  if [ -n "$report" ]; then
+    stop_reason="$(sed -n 's/.*"stop_reason":[[:space:]]*"\([a-z_]*\)".*/\1/p' "$report" | head -1)"
+    running_time="$(sed -n 's/.*"running_time":[[:space:]]*\([0-9.]*\).*/\1/p' "$report" | head -1)"
+  fi
+  truncated=0
+  if [ -n "$elapsed" ] && [ "$elapsed" -ge "$CONTRACT_BUDGET" ]; then truncated=1; fi
+  if [ "$stop_reason" = "max_time" ]; then truncated=1; fi
+  if [ "$rc" -eq 0 ] && [ "$truncated" -eq 1 ]; then
+    # rc 0, but the pass consumed its whole --max-time budget: unfinished, proves nothing
+    # about the contract - the script's own principle, applied to the contract phase.
+    echo "pass $name: FAIL (incomplete: exit $rc after ${elapsed}s wall against the ${CONTRACT_BUDGET}s pass budget, schemathesis stop_reason=${stop_reason:-unknown} running_time=${running_time:-?}s from $report - an unfinished contract pass proves nothing about the contract; this is NOT a verdict that the contract was violated; raise --contract-budget and re-run)"
+    printf 'fail\n' > "$SCRATCH/pass$name.status"
+  elif [ "$rc" -eq 0 ] && [ "$live" = "up" ]; then
+    echo "pass $name: completeness evidence: ${elapsed}s wall < ${CONTRACT_BUDGET}s budget, schemathesis stop_reason=${stop_reason:-unknown} running_time=${running_time:-?}s from $report (the pass finished inside its budget)"
     echo "pass $name: exit $rc, post-pass liveness up -> ok"
     printf 'ok\n' > "$SCRATCH/pass$name.status"
   elif [ -n "$evidence" ] || [ "$live" = "down" ]; then
@@ -605,15 +636,17 @@ PY
         [ -n "$OPID_BOOKINGS" ] && ST_EXCLUDE_A+=(--exclude-operation-id "$OPID_BOOKINGS")
 
         echo "pass A (strict, all operations except POST /reset and POST /bookings):"
+        T_A0=$(date +%s)   # per-pass wall clock (RC-COMPLETE): measured for THIS pass only,
         timeout $(( CONTRACT_BUDGET + 30 )) "$ST_BIN" "${ST_COMMON[@]}" \
           --max-examples 30 --max-failures 10 \
           --checks not_a_server_error,status_code_conformance,content_type_conformance,response_schema_conformance \
           "${ST_EXCLUDE_A[@]}" \
           --report-dir "$ST_REPORT/strict" --report json
         RC_A=$?
+        ELAPSED_A=$(( $(date +%s) - T_A0 ))   # never a phase-level timer
         probe_liveness postA
         LIVENESS_POST_A="$(cat "$SCRATCH/liveness-postA.status")"
-        classify_contract_pass A "$RC_A" "$SCRATCH/uvicorn-passA.log"
+        classify_contract_pass A "$RC_A" "$SCRATCH/uvicorn-passA.log" "$ELAPSED_A"
       fi
       stop_server
 
@@ -632,15 +665,17 @@ PY
         classify_seed B
       else
         echo "pass B (POST /bookings only, full check set: 429 is documented, so status_code_conformance applies):"
+        T_B0=$(date +%s)   # per-pass wall clock (RC-COMPLETE) for THIS pass only
         timeout $(( CONTRACT_BUDGET + 30 )) "$ST_BIN" "${ST_COMMON[@]}" \
           --max-examples 15 --max-failures 5 \
           --checks not_a_server_error,status_code_conformance,response_schema_conformance \
           --include-operation-id "$OPID_BOOKINGS" \
           --report-dir "$ST_REPORT/bookings" --report json
         RC_B=$?
+        ELAPSED_B=$(( $(date +%s) - T_B0 ))   # never a phase-level timer
         probe_liveness postB
         LIVENESS_POST_B="$(cat "$SCRATCH/liveness-postB.status")"
-        classify_contract_pass B "$RC_B" "$SCRATCH/uvicorn-passB.log"
+        classify_contract_pass B "$RC_B" "$SCRATCH/uvicorn-passB.log" "$ELAPSED_B"
       fi
 
       # Aggregation reads the verdict files, which are now the only place a pass verdict
@@ -650,7 +685,7 @@ PY
       PASS_STATUS_B="$(read_verdict B)"
       if [ "$PASS_STATUS_A" = "blocked" ] || [ "$PASS_STATUS_B" = "blocked" ]; then CONTRACT_BLOCKED=1; fi
       if [ "$PASS_STATUS_A" = "fail" ] || [ "$PASS_STATUS_B" = "fail" ]; then OVERALL=1; fi
-      R_CONTRACT="pass A exit ${RC_A:--} ($PASS_STATUS_A), pass B exit ${RC_B:--} ($PASS_STATUS_B) (POST /reset excluded: destroys state; POST /bookings: full conformance, 429 documented); liveness preA=${LIVENESS_PRE_A:--} postA=${LIVENESS_POST_A:--} preB=${LIVENESS_PRE_B:--} postB=${LIVENESS_POST_B:--}; database $RC_DB (per-invocation, dropped at cleanup); logs $SCRATCH/uvicorn-passA.log and $SCRATCH/uvicorn-passB.log"
+      R_CONTRACT="pass A exit ${RC_A:--} ($PASS_STATUS_A), pass B exit ${RC_B:--} ($PASS_STATUS_B) (POST /reset excluded: destroys state; POST /bookings: full conformance, 429 documented); liveness preA=${LIVENESS_PRE_A:--} postA=${LIVENESS_POST_A:--} preB=${LIVENESS_PRE_B:--} postB=${LIVENESS_POST_B:--}; completeness A=${ELAPSED_A:--}s B=${ELAPSED_B:--}s vs budget ${CONTRACT_BUDGET}s (per-pass wall clock; elapsed >= budget means the pass never finished, verdict fail/incomplete); database $RC_DB (per-invocation, dropped at cleanup); logs $SCRATCH/uvicorn-passA.log and $SCRATCH/uvicorn-passB.log"
       if [ "$CONTRACT_BLOCKED" -eq 1 ]; then
         R_CONTRACT="BLOCKED - infrastructure failure during the contract phase (evidence printed above); re-run required, a BLOCKED is not a pass: $R_CONTRACT"
       fi
