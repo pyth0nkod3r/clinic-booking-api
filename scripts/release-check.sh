@@ -93,6 +93,30 @@
 #     PYTHONPATH=<scratch> with scripts/release-samples/sitecustomize.py (heap temp dir)
 #   If the shim is missing the mutation phase reports BLOCKED with the exact evidence
 #   instead of pretending the pass happened.
+#
+# CONTRACT PHASE INFRASTRUCTURE ISOLATION (RC-HYGIENE, run 20261130-tdd-adoption)
+#   Proven problem: two Schemathesis invocations sharing one scratch database and one
+#   shared uvicorn log let a scratch-postmaster collapse (proot /dev/shm gap:
+#   "could not map shared memory segment", "unexpected postmaster exit", then
+#   ConnectionDoesNotExistError / ConnectionRefusedError through the app's catch-all)
+#   masquerade as genuine contract failures.
+#   The contract phase now:
+#   - provisions a per-invocation database <test-db>_rc_<pid> on the loopback scratch
+#     cluster through the cluster-admin path (runuser -u pgtest + createdb/psql/dropdb,
+#     the same admin path pg-local.sh's ensure_db uses), seeds it through the app's own
+#     POST /reset, and drops it in the exit trap (success, failure and Ctrl-C). Two
+#     invocations or phases never share one database; if provisioning is impossible the
+#     phase reports BLOCKED, never FAIL and never a shared-database fallback.
+#   - gives each Schemathesis pass its own uvicorn and its own log
+#     (.release-work/uvicorn-passA.log, .release-work/uvicorn-passB.log).
+#   - runs pg_isready before and after each pass; all four results print in the
+#     phase summary.
+#   - classifies a pass as BLOCKED only on the narrow infrastructure signature: the
+#     server log contains ConnectionDoesNotExistError, ConnectionRefusedError,
+#     "could not map shared memory" or "unexpected postmaster exit", OR the post-pass
+#     pg_isready fails. The triggering evidence lines are printed. BLOCKED is never a
+#     pass: the script exits 3 (distinct from 0=PASS and 1=FAIL) and the summary
+#     instructs a re-run. Failures with no infra signature stay FAIL.
 # =====================================================================================
 set -uo pipefail
 
@@ -107,6 +131,19 @@ SEM_SHIM="/workspace/.tools/posixsem/sem_shim.so"
 SEM_STATE="/workspace/.tools/posixsem/state"
 PG_LOCAL_PID=""
 PG_LOCAL_LOG="$SCRATCH/pg-local.log"
+
+# Contract-phase isolation state (RC-HYGIENE)
+RC_DB=""                  # per-invocation contract database, <test-db>_rc_<pid>
+RC_DB_CREATED=0
+CONTRACT_BLOCKED=0
+SERVER_LOG=""
+PG_LIVENESS=""            # up|down from probe_liveness
+PG_LIVENESS_MSG=""
+PASS_STATUS_A=""; PASS_STATUS_B=""       # ok|blocked|fail
+LIVENESS_PRE_A=""; LIVENESS_POST_A=""; LIVENESS_PRE_B=""; LIVENESS_POST_B=""
+RC_A=""; RC_B=""
+OPID_BOOKINGS=""; OPID_RESET=""
+BLOCKED_SIG='ConnectionDoesNotExistError|ConnectionRefusedError|could not map shared memory|unexpected postmaster exit'
 
 PHASES="fast,contract,mutation"
 CONTRACT_BUDGET=60
@@ -152,7 +189,7 @@ R_MUTATION="skipped"
 OVERALL=0
 T_START=$(date +%s)
 
-cleanup() {
+stop_server() {
   if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
     kill -TERM "$SERVER_PID" 2>/dev/null
     for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -161,8 +198,26 @@ cleanup() {
     done
     kill -KILL "$SERVER_PID" 2>/dev/null
     wait "$SERVER_PID" 2>/dev/null
-    echo "uvicorn (pid $SERVER_PID) stopped"
+    echo "uvicorn (pid $SERVER_PID, log ${SERVER_LOG:-unknown}) stopped"
+    SERVER_PID=""
   fi
+}
+
+drop_contract_db() {
+  # Runs from the EXIT/INT/TERM trap, so success, failure and Ctrl-C all drop it.
+  if [ "$RC_DB_CREATED" -eq 1 ] && [ -n "$RC_DB" ]; then
+    RC_DB_CREATED=0
+    if runuser -u pgtest -- dropdb -h 127.0.0.1 -p 5433 "$RC_DB" 2>/dev/null; then
+      echo "isolation: dropped per-invocation contract database $RC_DB"
+    else
+      echo "isolation: could not drop $RC_DB (cluster unavailable) - remove it with: runuser -u pgtest -- dropdb -h 127.0.0.1 -p 5433 $RC_DB"
+    fi
+  fi
+}
+
+cleanup() {
+  stop_server
+  drop_contract_db
   if [ -n "$PG_LOCAL_PID" ] && kill -0 "$PG_LOCAL_PID" 2>/dev/null; then
     kill -TERM "$PG_LOCAL_PID" 2>/dev/null
     sleep 2
@@ -173,6 +228,95 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 mkdir -p "$SCRATCH"
+
+# ---- contract-phase helpers (RC-HYGIENE) --------------------------------------------
+# One server per Schemathesis pass, one log per server.
+start_server() {
+  SERVER_LOG="$1"
+  ( cd api && exec "$UVICORN_BIN" server:app --host 127.0.0.1 --port "$PORT" --log-level warning ) \
+    > "$SERVER_LOG" 2>&1 &
+  SERVER_PID=$!
+  local ready=0
+  for _ in $(seq 1 40); do
+    if curl -sf -o /dev/null "http://127.0.0.1:$PORT/openapi.json"; then ready=1; break; fi
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then break; fi
+    sleep 0.5
+  done
+  [ "$ready" -eq 1 ]
+}
+
+# pg_isready against the per-invocation database; prints the raw result and sets
+# PG_LIVENESS (up|down) plus PG_LIVENESS_MSG for evidence lines.
+probe_liveness() {
+  PG_LIVENESS_MSG="$(pg_isready -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$RC_DB" -t 10 2>&1)"
+  if [ $? -eq 0 ]; then PG_LIVENESS="up"; else PG_LIVENESS="down"; fi
+  echo "  liveness probe: $PG_LIVENESS_MSG"
+}
+
+# BLOCKED only on the narrow infrastructure signature (server-log match or a failed
+# post-pass pg_isready); everything else with a nonzero exit stays a genuine FAIL.
+classify_contract_pass() {
+  local name="$1" rc="$2" log="$3" live="$4" evidence
+  evidence="$(grep -E "$BLOCKED_SIG" "$log" 2>/dev/null | head -8)"
+  if [ "$rc" -eq 0 ] && [ "$live" = "up" ]; then
+    PASS_STATUS="ok"
+    echo "pass $name: exit $rc, post-pass liveness up -> ok"
+  elif [ -n "$evidence" ] || [ "$live" = "down" ]; then
+    PASS_STATUS="blocked"
+    echo "pass $name: BLOCKED (infrastructure - not a contract verdict; exit $rc)"
+    if [ -n "$evidence" ]; then
+      echo "  evidence from $log:"
+      printf '%s\n' "$evidence"
+    fi
+    if [ "$live" = "down" ]; then
+      echo "  evidence: post-pass pg_isready failed: $PG_LIVENESS_MSG"
+    fi
+  else
+    PASS_STATUS="fail"
+    echo "pass $name: FAIL (exit $rc, no infrastructure signature - genuine contract failure)"
+  fi
+}
+
+# Per-invocation scratch database on the loopback scratch cluster, through the
+# cluster-admin path (the same runuser -u pgtest path pg-local.sh's ensure_db uses).
+# The clinic role has no CREATEDB privilege, so the admin path is the only correct one.
+provision_contract_db() {
+  RC_DB="${PG_DB%_test}_rc_$$"
+  case "$PG_HOST" in
+    127.0.0.1|localhost|::1) ;;
+    *) echo "  isolation: cannot administer $PG_HOST - the contract phase only supports the loopback scratch cluster"; return 1 ;;
+  esac
+  if [ "$PG_PORT" != "5433" ] || ! command -v runuser >/dev/null 2>&1; then
+    echo "  isolation: cannot administer the cluster at $PG_HOST:$PG_PORT through the scratch cluster-admin path"
+    return 1
+  fi
+  if runuser -u pgtest -- createdb -h "$PG_HOST" -p "$PG_PORT" -O "$PG_USER" "$RC_DB" 2>"$SCRATCH/createdb.err"; then
+    RC_DB_CREATED=1
+    echo "  isolation: created per-invocation contract database $RC_DB (this PID only; a shared scratch database is never used)"
+    runuser -u pgtest -- psql -h "$PG_HOST" -p "$PG_PORT" -d postgres -tAc \
+      "SELECT '  cluster listing confirms: ' || datname FROM pg_database WHERE datname = '$RC_DB'"
+    return 0
+  fi
+  echo "  isolation: createdb $RC_DB failed:"
+  cat "$SCRATCH/createdb.err"
+  return 1
+}
+
+# Seed through the app's own POST /reset (no SQL in the harness): two future slots,
+# so pass B has a meaningful POST /bookings target on a database that starts empty.
+seed_contract_db() {
+  local start end payload
+  start="$(date -u -d '+1 day' +'%Y-%m-%dT%H:%M:%SZ')"
+  end="$(date -u -d '+2 days' +'%Y-%m-%dT%H:%M:%SZ')"
+  payload="{\"slots\":[{\"id\":\"rc-s1\",\"provider\":\"Dr Alaba\",\"start\":\"$start\",\"end\":\"$end\"},{\"id\":\"rc-s2\",\"provider\":\"Dr Bello\",\"start\":\"$start\",\"end\":\"$end\"}]}"
+  if curl -sf -X POST "http://127.0.0.1:$PORT/reset" -H "X-API-Key: $API_KEY" \
+       -H 'Content-Type: application/json' -d "$payload" >/dev/null; then
+    echo "  seed: POST /reset planted 2 future slots in $RC_DB"
+    return 0
+  fi
+  echo "  seed: POST /reset against $RC_DB failed - the phase cannot run meaningfully"
+  return 1
+}
 
 # Scratch Postgres: probe first, and only start the workspace cluster if it is
 # down (started as a child of this script and stopped by the trap, because
@@ -219,23 +363,27 @@ if want contract; then
   DSN_FIELDS="$(uv run --no-sync python tests/dsn_env.py)"
   IFS=$'\x1f' read -r DSN_STATE PG_HOST PG_PORT PG_DB PG_USER PG_SOCK DSN_NOTE <<< "$DSN_FIELDS"
   if [ "$DSN_STATE" = "refused" ]; then
-    R_CONTRACT="BLOCKED (test DSN refused: $DSN_NOTE)"
-    OVERALL=1
+    R_CONTRACT="BLOCKED (test DSN refused: $DSN_NOTE) - re-run required"
+    CONTRACT_BLOCKED=1
   else
     if [ -n "$DSN_NOTE" ]; then echo "dsn note: $DSN_NOTE"; fi
     pg_isready -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -t 10
     if [ $? -ne 0 ]; then
-      R_CONTRACT="BLOCKED (Postgres $PG_HOST:$PG_PORT unreachable - start it as a persistent background task: bash /workspace/multiagent/tools/pg-local.sh run)"
-      OVERALL=1
+      R_CONTRACT="BLOCKED (Postgres $PG_HOST:$PG_PORT unreachable - start it as a persistent background task: bash /workspace/multiagent/tools/pg-local.sh run) - re-run required"
+      CONTRACT_BLOCKED=1
     elif [ ! -x "$ST_BIN" ]; then
-      R_CONTRACT="BLOCKED (schemathesis not installed in $PYVENV)"
-      OVERALL=1
+      R_CONTRACT="BLOCKED (schemathesis not installed in $PYVENV) - re-run required"
+      CONTRACT_BLOCKED=1
+    elif ! provision_contract_db; then
+      R_CONTRACT="BLOCKED (could not provision the per-invocation contract database; the contract phase never falls back to a shared scratch database) - re-run required"
+      CONTRACT_BLOCKED=1
     else
       mkdir -p "$SCRATCH" "$ST_REPORT"
 
       # Scratch DSN for the server process, and a scratch key the script chose. Nothing
-      # here reads .env: the app falls back to env only.
-      DSN="postgres://${PG_USER}@${PG_HOST}:${PG_PORT}/${PG_DB}"
+      # here reads .env: the app falls back to env only. The server is aimed at the
+      # per-invocation database provisioned above - never a shared scratch database.
+      DSN="postgres://${PG_USER}@${PG_HOST}:${PG_PORT}/${RC_DB}"
       export API_KEY="u4-release-scratch-key"
       export DATABASE_URL="$DSN"
 
@@ -254,22 +402,22 @@ for p in (start, start + 1, start + 2, 8199, 7777, 9911):
         break
 PY
 )"
-      echo "server: uvicorn 127.0.0.1:$PORT | db $PG_HOST:$PG_PORT/$PG_DB | auth X-API-Key (scratch value)"
+      echo "server: uvicorn 127.0.0.1:$PORT | db $PG_HOST:$PG_PORT/$RC_DB (per-invocation) | auth X-API-Key (scratch value)"
 
-      ( cd api && exec "$UVICORN_BIN" server:app --host 127.0.0.1 --port "$PORT" --log-level warning ) \
-        > "$SCRATCH/uvicorn.log" 2>&1 &
-      SERVER_PID=$!
-
-      READY=0
-      for _ in $(seq 1 40); do
-        if curl -sf -o /dev/null "http://127.0.0.1:$PORT/openapi.json"; then READY=1; break; fi
-        if ! kill -0 "$SERVER_PID" 2>/dev/null; then break; fi
-        sleep 0.5
-      done
-      if [ $READY -ne 1 ]; then
-        R_CONTRACT="BLOCKED (uvicorn did not serve /openapi.json - see $SCRATCH/uvicorn.log)"
-        OVERALL=1
-        cat "$SCRATCH/uvicorn.log"
+      # ---- pass A: its own server, its own log, pg_isready before and after ----
+      echo "pass A liveness:"
+      probe_liveness
+      LIVENESS_PRE_A="$PG_LIVENESS"
+      if [ "$LIVENESS_PRE_A" = "down" ]; then
+        PASS_STATUS_A="blocked"
+        echo "pass A BLOCKED: pre-pass pg_isready failed (infrastructure)"
+      elif ! start_server "$SCRATCH/uvicorn-passA.log"; then
+        PASS_STATUS_A="blocked"
+        echo "pass A BLOCKED: uvicorn did not serve /openapi.json - see $SCRATCH/uvicorn-passA.log"
+        tail -20 "$SCRATCH/uvicorn-passA.log"
+      elif ! seed_contract_db; then
+        PASS_STATUS_A="blocked"
+        echo "pass A BLOCKED: could not seed $RC_DB via POST /reset (infrastructure)"
       else
         # FastAPI derives operationIds from the handler name and the path
         # (create_booking_bookings_post, reset_reset_post). They are read from the
@@ -328,22 +476,51 @@ PY
           "${ST_EXCLUDE_A[@]}" \
           --report-dir "$ST_REPORT/strict" --report json
         RC_A=$?
-        [ $RC_A -eq 0 ] || OVERALL=1
+        probe_liveness
+        LIVENESS_POST_A="$PG_LIVENESS"
+        classify_contract_pass A "$RC_A" "$SCRATCH/uvicorn-passA.log" "$LIVENESS_POST_A"
+        PASS_STATUS_A="$PASS_STATUS"
+      fi
+      stop_server
 
-        if [ -z "$OPID_BOOKINGS" ]; then
-          R_CONTRACT="BLOCKED (could not resolve the POST /bookings operationId, so pass B cannot be scoped to one operation); pass A exit $RC_A"
-          OVERALL=1
-        else
-          echo "pass B (POST /bookings only, full check set: 429 is documented, so status_code_conformance applies):"
-          timeout $(( CONTRACT_BUDGET + 30 )) "$ST_BIN" "${ST_COMMON[@]}" \
-            --max-examples 15 --max-failures 5 \
-            --checks not_a_server_error,status_code_conformance,response_schema_conformance \
-            --include-operation-id "$OPID_BOOKINGS" \
-            --report-dir "$ST_REPORT/bookings" --report json
-          RC_B=$?
-          [ $RC_B -eq 0 ] || OVERALL=1
-          R_CONTRACT="pass A exit $RC_A, pass B exit $RC_B (POST /reset excluded: destroys state; POST /bookings: full conformance, 429 documented)"
-        fi
+      # ---- pass B: a second server, a second log, pg_isready before and after ----
+      echo "pass B liveness:"
+      probe_liveness
+      LIVENESS_PRE_B="$PG_LIVENESS"
+      if [ -z "$OPID_BOOKINGS" ]; then
+        PASS_STATUS_B="blocked"
+        echo "pass B BLOCKED: could not resolve the POST /bookings operationId, so pass B cannot be scoped to one operation"
+      elif [ "$LIVENESS_PRE_B" = "down" ]; then
+        PASS_STATUS_B="blocked"
+        echo "pass B BLOCKED: pre-pass pg_isready failed (infrastructure)"
+      elif ! start_server "$SCRATCH/uvicorn-passB.log"; then
+        PASS_STATUS_B="blocked"
+        echo "pass B BLOCKED: uvicorn did not serve /openapi.json - see $SCRATCH/uvicorn-passB.log"
+        tail -20 "$SCRATCH/uvicorn-passB.log"
+      elif ! seed_contract_db; then
+        PASS_STATUS_B="blocked"
+        echo "pass B BLOCKED: could not seed $RC_DB via POST /reset (infrastructure)"
+      else
+        echo "pass B (POST /bookings only, full check set: 429 is documented, so status_code_conformance applies):"
+        timeout $(( CONTRACT_BUDGET + 30 )) "$ST_BIN" "${ST_COMMON[@]}" \
+          --max-examples 15 --max-failures 5 \
+          --checks not_a_server_error,status_code_conformance,response_schema_conformance \
+          --include-operation-id "$OPID_BOOKINGS" \
+          --report-dir "$ST_REPORT/bookings" --report json
+        RC_B=$?
+        probe_liveness
+        LIVENESS_POST_B="$PG_LIVENESS"
+        classify_contract_pass B "$RC_B" "$SCRATCH/uvicorn-passB.log" "$LIVENESS_POST_B"
+        PASS_STATUS_B="$PASS_STATUS"
+      fi
+
+      # Aggregation: a BLOCKED is never a pass and never a FAIL verdict either - it
+      # carries its own exit semantics (3) and a re-run instruction.
+      if [ "$PASS_STATUS_A" = "blocked" ] || [ "$PASS_STATUS_B" = "blocked" ]; then CONTRACT_BLOCKED=1; fi
+      if [ "$PASS_STATUS_A" = "fail" ] || [ "$PASS_STATUS_B" = "fail" ]; then OVERALL=1; fi
+      R_CONTRACT="pass A exit ${RC_A:--} ($PASS_STATUS_A), pass B exit ${RC_B:--} ($PASS_STATUS_B) (POST /reset excluded: destroys state; POST /bookings: full conformance, 429 documented); liveness preA=${LIVENESS_PRE_A:--} postA=${LIVENESS_POST_A:--} preB=${LIVENESS_PRE_B:--} postB=${LIVENESS_POST_B:--}; database $RC_DB (per-invocation, dropped at cleanup); logs $SCRATCH/uvicorn-passA.log and $SCRATCH/uvicorn-passB.log"
+      if [ "$CONTRACT_BLOCKED" -eq 1 ]; then
+        R_CONTRACT="BLOCKED - infrastructure failure during the contract phase (evidence printed above); re-run required, a BLOCKED is not a pass: $R_CONTRACT"
       fi
       cleanup
       SERVER_PID=""
@@ -499,9 +676,13 @@ echo "contract      : $R_CONTRACT"
 echo "mutation      : $R_MUTATION"
 echo "total time    : ${TOTAL}s"
 echo "artifacts     : $SCRATCH (gitignored)"
-if [ $OVERALL -eq 0 ]; then
-  echo "RELEASE CHECK: PASS"
-else
+if [ $OVERALL -ne 0 ]; then
   echo "RELEASE CHECK: FAIL"
+  exit $OVERALL
 fi
-exit $OVERALL
+if [ $CONTRACT_BLOCKED -ne 0 ]; then
+  echo "RELEASE CHECK: BLOCKED (infrastructure, exit 3) - re-run: bash scripts/release-check.sh --only contract; a BLOCKED must never be reported as PASS"
+  exit 3
+fi
+echo "RELEASE CHECK: PASS"
+exit 0
