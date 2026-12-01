@@ -73,7 +73,8 @@
 #   That set carries the security- and contract-relevant logic: key comparison, cursor
 #   encode/decode, input cleaning, response serialisation, and the input boundary itself.
 #   The sample is run in a scratch tree (scripts/release-samples/) so the repo's source and
-#   tests are never mutated or collected. This sample generates 121 mutants; at roughly
+#   tests are never mutated or collected. This sample generates 128 mutants (121 before
+#   U5-FIX added api/textguard.py); at roughly
 #   2.5 s per mutant on this phone that is about 5 minutes, which is why the phase has a
 #   420 s cap and an explicit worker count (--max-children 3).
 #   Gate: the pass must judge every mutant it generated (an unfinished mutation run proves
