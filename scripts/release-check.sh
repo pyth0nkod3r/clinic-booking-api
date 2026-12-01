@@ -149,7 +149,10 @@
 #   writer cannot observe in time) is a separate unit and is not faked here. Corroboration raises
 #   the cost of fabrication; it does not make fabrication impossible, and the gate says so.
 #   Consequence for verdicts: file evidence can only REFUSE a pass. A missing, stale, refused,
-#   truncated, internally inconsistent or log-disagreeing report never contributes to a PASS.
+#   truncated, internally inconsistent or log-disagreeing report never contributes to a PASS. One
+#   refusal is deliberately asymmetric: the access-log band [generated, generated*3+10] rejects a
+#   pass whose log holds FEWER responses than the report's generated cases, which can cost an
+#   honest pass a PASS but can never grant a dishonest one, and loosening it is not authorised.
 # =====================================================================================
 set -uo pipefail
 
@@ -473,7 +476,10 @@ snapshot_report() {
 #      the generated statistic and CORROBORATION_MIN_LOG on the response count this gate counted
 #      from the access log itself.
 #   4. Cross-source consistency, tolerance unchanged: log responses lie in
-#      [generated, generated*3+10].
+#      [generated, generated*3+10]. The band is intentionally ONE-SIDED (RC-GATE-HONEST4, critic
+#      finding 3): a log with FEWER responses than the report's generated cases is refused even
+#      for an honest pass. That asymmetry can only ever cost a PASS, never grant a false one, so
+#      it is kept; loosening the lower side is not authorised.
 #
 # WHAT THIS CAN CERTIFY: consistency - the snapshot's numbers hang together and agree with the
 # traffic this invocation's access log recorded, and the snapshot was written inside this pass's
@@ -599,10 +605,10 @@ corroborate_completion() {
       return 1 ;;
   esac
 
+  # reason now collects ONLY genuine internal-inconsistency clauses. The report-side absolute
+  # floor is a different kind of refusal and is printed as such further down (RC-GATE-HONEST4,
+  # critic finding 2): a shallow pass must never be quoted as a report that contradicts itself.
   reason=""
-  if [ "$generated" -lt "$CORROBORATION_MIN_REPORT_CASES" ]; then
-    reason="$reason generated(${generated}<${CORROBORATION_MIN_REPORT_CASES})"
-  fi
   if [ "$ops_tested" -lt 1 ] || [ "$ops_selected" -lt "$ops_tested" ] || [ "$ops_total" -lt "$ops_selected" ]; then
     reason="$reason operations(total>=selected>=tested>=1 violated at ${ops_total}/${ops_selected}/${ops_tested})"
   fi
@@ -619,12 +625,30 @@ corroborate_completion() {
     record_uncorroborated "$name" "$detail" "the report's own statistics are mutually inconsistent (${reason# }) - a report that contradicts itself, or one that carries a single number where a genuine run carries many, cannot corroborate anything"
     return 1
   fi
+  # Absolute report-side floor, its own reason (RC-GATE-HONEST4, critic finding 2): a generated
+  # total below CORROBORATION_MIN_REPORT_CASES is a FLOOR MISS - the pass was too shallow to
+  # certify anything - and it is not a claim that the report contradicts itself. The verdict
+  # (UNCORROBORATED), the recorded status file and the detail line are unchanged; only the
+  # human-readable reason differs. Genuine self-contradiction is reported by the block above.
+  if [ "$generated" -lt "$CORROBORATION_MIN_REPORT_CASES" ]; then
+    record_uncorroborated "$name" "$detail" "report generated=${generated} is below the absolute floor CORROBORATION_MIN_REPORT_CASES=${CORROBORATION_MIN_REPORT_CASES} - this pass produced too few cases to corroborate anything; this is a floor miss, not a self-contradiction"
+    return 1
+  fi
   if [ "$log_responses" -lt "$CORROBORATION_MIN_LOG" ]; then
     record_uncorroborated "$name" "$detail" "this pass's access log holds ${log_responses} response(s), below the absolute floor of ${CORROBORATION_MIN_LOG} - a pass that served almost no traffic certifies nothing, whatever its report claims"
     return 1
   fi
+  # Rule 4 - cross-source consistency, bound UNCHANGED: log responses must lie in
+  # [generated, generated*3+10]. The band is deliberately ONE-SIDED on the low end
+  # (RC-GATE-HONEST4, critic finding 3): when this pass's access log holds FEWER responses than
+  # the report's generated cases - a genuine 37-case pass whose log shows 20 responses, say
+  # because cases were filtered before the request or log lines were lost - the pass is refused.
+  # That can refuse an honest pass; it can never admit a dishonest one, so the asymmetry is
+  # accepted conservatism, not a bug: this bound only ever produces a FAIL, never a false PASS.
+  # Loosening the lower side is NOT authorised in this unit - the lower bound is exactly what
+  # stops a report from claiming more cases than the recorded traffic could support.
   if [ "$log_responses" -lt "$generated" ] || [ "$log_responses" -gt $(( generated * 3 + 10 )) ]; then
-    record_uncorroborated "$name" "$detail" "the report's statistics do not agree with the independently collected uvicorn access log beyond the documented tolerance"
+    record_uncorroborated "$name" "$detail" "the report's statistics do not agree with the independently collected uvicorn access log beyond the documented tolerance log in [generated, generated*3+10] (log=${log_responses} generated=${generated}) - the low side refuses on purpose: a log holding FEWER responses than the report's cases is refused rather than trusted, which can cost an honest pass a PASS but can never grant a dishonest one; loosening this bound is not authorised"
     return 1
   fi
   echo "corroboration: CORROBORATED - $detail - the report's statistics are mutually consistent and consistent with the access log this invocation collected; this says NOTHING about who wrote the report (see COMPLETION EVIDENCE in the header)"
@@ -1130,7 +1154,7 @@ PY
         [ -n "$OPID_BOOKINGS" ] && ST_EXCLUDE_A+=(--exclude-operation-id "$OPID_BOOKINGS")
 
         echo "pass A (strict, all operations except POST /reset and POST /bookings):"
-        reset_report_dir strict   # gate 11 (RC-GATE-HONEST): this pass's report tree starts empty, marker planted for provenance
+        reset_report_dir strict   # gate 11 (RC-GATE-HONEST): this pass's report tree starts empty; the .pass-start marker planted here is a freshness window filter, not provenance
         T_A0=$(date +%s)   # per-pass wall clock (RC-COMPLETE): measured for THIS pass only,
         timeout $(( CONTRACT_BUDGET + 30 )) "$ST_BIN" "${ST_COMMON[@]}" \
           --max-examples "$MAX_EXAMPLES_A" --max-failures 10 \
@@ -1163,7 +1187,7 @@ PY
         classify_seed B
       else
         echo "pass B (POST /bookings only, full check set: 429 is documented, so status_code_conformance applies):"
-        reset_report_dir bookings   # gate 11 (RC-GATE-HONEST): this pass's report tree starts empty, marker planted for provenance
+        reset_report_dir bookings   # gate 11 (RC-GATE-HONEST): this pass's report tree starts empty; the .pass-start marker planted here is a freshness window filter, not provenance
         T_B0=$(date +%s)   # per-pass wall clock (RC-COMPLETE) for THIS pass only
         timeout $(( CONTRACT_BUDGET + 30 )) "$ST_BIN" "${ST_COMMON[@]}" \
           --max-examples "$MAX_EXAMPLES_B" --max-failures 5 \
@@ -1199,7 +1223,7 @@ PY
       if mkdir -p "$ARCHIVE" 2>/dev/null; then
         cp "$ST_REPORT"/strict/*.json "$ST_REPORT"/strict/.locked-*.json "$ST_REPORT"/bookings/*.json "$ST_REPORT"/bookings/.locked-*.json "$SCRATCH"/schemathesis-passA.log "$SCRATCH"/schemathesis-passB.log "$SCRATCH"/uvicorn-passA.log "$SCRATCH"/uvicorn-passB.log "$SCRATCH"/coverageA.status "$SCRATCH"/coverageB.status "$SCRATCH"/coverage-detailA.txt "$SCRATCH"/coverage-detailB.txt "$SCRATCH"/corroborationA.status "$SCRATCH"/corroborationB.status "$SCRATCH"/corroboration-detailA.txt "$SCRATCH"/corroboration-detailB.txt "$ARCHIVE"/ 2>/dev/null
         echo "evidence archive: $ARCHIVE (gitignored, retained by design; report JSONs, access logs and coverage records are never committed)"
-        if git check-ignore -q "$SCRATCH" 2>/dev/null; then echo "archive provenance: git check-ignore confirms $SCRATCH is ignored - nothing generated is committed"; else echo "archive provenance: WARNING - $SCRATCH is NOT gitignored"; fi
+        if git check-ignore -q "$SCRATCH" 2>/dev/null; then echo "archive hygiene: git check-ignore confirms $SCRATCH is ignored - nothing generated is committed"; else echo "archive hygiene: WARNING - $SCRATCH is NOT gitignored"; fi
       fi
       cleanup
       SERVER_PID=""
