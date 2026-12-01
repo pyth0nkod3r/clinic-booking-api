@@ -271,6 +271,22 @@ record_blocked() {
 # post-pass pg_isready); everything else with a nonzero exit stays a genuine FAIL.
 # Verdict goes to $SCRATCH/pass<name>.status (no PASS_STATUS global); evidence goes to
 # stdout. The post-pass liveness value and message come from that pass's probe record.
+read_verdict() {
+  # Fail-closed verdict reader: only the exact vocabulary ok|blocked|fail is accepted. An
+  # absent, unreadable, empty or unknown verdict file names the pass and the file and is
+  # treated as BLOCKED - it can never contribute to a PASS.
+  local pass="$1" value
+  value="$(cat "$SCRATCH/pass$pass.status" 2>/dev/null)"
+  case "$value" in ok|blocked|fail) printf '%s' "$value"; return 0 ;; esac
+  if [ -e "$SCRATCH/pass$pass.status" ]; then
+    echo "verdict reader: pass $pass UNVERIFIED - verdict file $SCRATCH/pass$pass.status is unreadable, empty, or holds an unknown value (vocabulary: ok/blocked/fail) - treated as BLOCKED, never as a pass" >&2
+  else
+    echo "verdict reader: pass $pass UNVERIFIED - verdict file $SCRATCH/pass$pass.status is absent - treated as BLOCKED, never as a pass" >&2
+  fi
+  printf 'blocked'
+  return 1
+}
+
 classify_contract_pass() {
   local name="$1" rc="$2" log="$3" live evidence msg
   live="$(cat "$SCRATCH/liveness-post$name.status" 2>/dev/null)"
@@ -289,6 +305,13 @@ classify_contract_pass() {
       echo "  evidence: post-pass pg_isready failed: $msg"
     fi
     printf 'blocked\n' > "$SCRATCH/pass$name.status"
+  elif [ "$rc" -eq 124 ] || [ "$rc" -eq 143 ]; then
+    # The wall-clock wrapper cut the pass off. An unfinished contract pass proves nothing
+    # about the contract - same reasoning as the mutation phase's incomplete wording. The
+    # line is deliberately distinct so no reader is told the contract was violated. Kept
+    # non-passing: the verdict stays fail (gate exit 1), never ok, never silently blocked.
+    echo "pass $name: FAIL (incomplete: exit $rc - the pass ran out of its ${CONTRACT_BUDGET}s --max-time budget or was signalled, and an unfinished contract pass proves nothing; this is NOT a verdict that the contract was violated; raise --contract-budget and re-run)"
+    printf 'fail\n' > "$SCRATCH/pass$name.status"
   else
     echo "pass $name: FAIL (exit $rc, no infrastructure signature - genuine contract failure)"
     printf 'fail\n' > "$SCRATCH/pass$name.status"
@@ -441,11 +464,19 @@ fi
 # -------------------------------------------------------------------------------------
 if want fast; then
   echo
-  echo "--- phase 1/3 fast gate: bash scripts/check.sh (unchanged) ---"
-  bash scripts/check.sh
-  rc=$?
-  R_FAST="exit $rc"
-  [ $rc -eq 0 ] || OVERALL=1
+  echo "--- phase 1/3 fast gate: bash scripts/check.sh (frozen artifact, project venv pinned on PATH) ---"
+  if [ ! -x "$PYVENV/bin/python" ]; then
+    echo "phase 1 fast gate: BLOCKED (project venv missing at $PYVENV - run: uv sync; the gate refuses an ambient fallback, because on this device an ambient PATH resolves a pytest without asyncpg)"
+    R_FAST="BLOCKED (project venv missing at $PYVENV) - re-run after uv sync"
+    OVERALL=1
+  else
+    # scripts/check.sh stays byte-identical (blob 6ee532ba); only this wrapper defines the
+    # interpreter environment, so PATH cannot pick up the stray /root/.local/bin/pytest.
+    PATH="$PYVENV/bin:$PATH" bash scripts/check.sh
+    rc=$?
+    R_FAST="exit $rc"
+    [ $rc -eq 0 ] || OVERALL=1
+  fi
   echo "phase 1 fast gate: $R_FAST"
 fi
 
@@ -455,6 +486,13 @@ fi
 if want contract; then
   echo
   echo "--- phase 2/3 contract fuzzing (Schemathesis) ---"
+
+  # Gate 11: clear this phase's own verdict/liveness/seed records at entry, so a record left
+  # by a previous run can never be read as this run's verdict. Only these records are
+  # removed - the directory and unrelated artifacts (logs, reports) survive.
+  mkdir -p "$SCRATCH"
+  rm -f "$SCRATCH"/passA.status "$SCRATCH"/passB.status "$SCRATCH"/liveness-*.status "$SCRATCH"/seed.status
+  echo "state: cleared this phase's verdict/liveness/seed records in $SCRATCH (previous runs' records are never read as this run's verdicts)"
 
   DSN_FIELDS="$(uv run --no-sync python tests/dsn_env.py)"
   IFS=$'\x1f' read -r DSN_STATE PG_HOST PG_PORT PG_DB PG_USER PG_SOCK DSN_NOTE <<< "$DSN_FIELDS"
@@ -608,8 +646,8 @@ PY
       # Aggregation reads the verdict files, which are now the only place a pass verdict
       # lives. A BLOCKED is never a pass and never a FAIL verdict either - it carries its
       # own exit semantics (3) and a re-run instruction.
-      PASS_STATUS_A="$(cat "$SCRATCH/passA.status" 2>/dev/null)"
-      PASS_STATUS_B="$(cat "$SCRATCH/passB.status" 2>/dev/null)"
+      PASS_STATUS_A="$(read_verdict A)"
+      PASS_STATUS_B="$(read_verdict B)"
       if [ "$PASS_STATUS_A" = "blocked" ] || [ "$PASS_STATUS_B" = "blocked" ]; then CONTRACT_BLOCKED=1; fi
       if [ "$PASS_STATUS_A" = "fail" ] || [ "$PASS_STATUS_B" = "fail" ]; then OVERALL=1; fi
       R_CONTRACT="pass A exit ${RC_A:--} ($PASS_STATUS_A), pass B exit ${RC_B:--} ($PASS_STATUS_B) (POST /reset excluded: destroys state; POST /bookings: full conformance, 429 documented); liveness preA=${LIVENESS_PRE_A:--} postA=${LIVENESS_POST_A:--} preB=${LIVENESS_PRE_B:--} postB=${LIVENESS_POST_B:--}; database $RC_DB (per-invocation, dropped at cleanup); logs $SCRATCH/uvicorn-passA.log and $SCRATCH/uvicorn-passB.log"
@@ -775,7 +813,7 @@ if [ $OVERALL -ne 0 ]; then
   exit $OVERALL
 fi
 if [ $CONTRACT_BLOCKED -ne 0 ]; then
-  echo "RELEASE CHECK: BLOCKED (infrastructure, exit 3) - re-run: bash scripts/release-check.sh --only contract; a BLOCKED must never be reported as PASS"
+  echo "RELEASE CHECK: BLOCKED (infrastructure or an unverifiable pass verdict, exit 3) - re-run: bash scripts/release-check.sh --only contract; a BLOCKED must never be reported as PASS"
   exit 3
 fi
 echo "RELEASE CHECK: PASS"
