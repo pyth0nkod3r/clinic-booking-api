@@ -123,6 +123,33 @@
 #     pg_isready fails. The triggering evidence lines are printed. BLOCKED is never a
 #     pass: the script exits 3 (distinct from 0=PASS and 1=FAIL) and the summary
 #     instructs a re-run. Failures with no infra signature stay FAIL.
+#
+# COMPLETION EVIDENCE: WHAT THIS GATE CAN AND CANNOT CERTIFY (RC-GATE-HONEST3)
+#   The contract phase produces two kinds of evidence per pass and they are kept apart.
+#   COVERAGE evidence is measured from this invocation's own uvicorn access log: the status
+#   codes genuinely served, the distinct (method, path, status) tuples, against the declared
+#   floors below. COMPLETION evidence is the pass's JSON report snapshot (stop_reason plus its
+#   statistics), cross-checked against that same access log.
+#   What the completion check CAN certify:
+#     - the snapshot was written after this pass's start marker, and no other report was written
+#       after the snapshot was taken;
+#     - the report's statistics are mutually consistent: several named statistics (generated
+#       cases, operations total/selected/tested, failure counts, per-operation valid-rate
+#       records, running time) that agree with one another, not a single number;
+#     - those statistics are consistent with this invocation's independently collected access
+#       log, and that log carries at least CORROBORATION_MIN_LOG logged responses on its own.
+#   What it CANNOT certify: PROVENANCE. Every report file is written on this filesystem by the
+#   same user that runs this script, and the access-log response count is readable by that same
+#   user. A writer willing to compose a complete, internally consistent report - copying the
+#   live log count into its own statistics - satisfies every completion rule above. Same-user
+#   file evidence cannot show who wrote a file, nor that this invocation caused the traffic a
+#   report describes. So no output of this script claims a report was produced by this
+#   invocation: an accepted report is described as CONSISTENT WITH this invocation's access log.
+#   A genuine provenance barrier (a location only the pass itself can write, or a source the
+#   writer cannot observe in time) is a separate unit and is not faked here. Corroboration raises
+#   the cost of fabrication; it does not make fabrication impossible, and the gate says so.
+#   Consequence for verdicts: file evidence can only REFUSE a pass. A missing, stale, refused,
+#   truncated, internally inconsistent or log-disagreeing report never contributes to a PASS.
 # =====================================================================================
 set -uo pipefail
 
@@ -207,6 +234,16 @@ FLOOR_A_405_SHARE_MAX=80
 FLOOR_B_CODES="201 409 422"
 FLOOR_B_TUPLES=3
 FLOOR_B_MIN="201=1 409=1 422=1"
+# RC-GATE-HONEST3: absolute corroboration floors, NEITHER derived from the report (the prior
+# rule anchored both ends of its tolerance on the report's own number, so a fabricator could
+# pick that number to satisfy it). Genuine measured runs at this commit: pass A generated=37
+# against 42 access-log responses; pass B generated=8 against 12. Both floors sit far below a
+# genuine run and above the trivial: a report claiming fewer than CORROBORATION_MIN_REPORT_CASES
+# generated cases, or a pass whose own server logged fewer than CORROBORATION_MIN_LOG responses,
+# is never corroborated whatever the other source claims. Hard-coded literals - no option or
+# environment variable widens them.
+CORROBORATION_MIN_REPORT_CASES=5
+CORROBORATION_MIN_LOG=6
 MUTATION_BUDGET=420
 MUT_CHILDREN=3
 MUT_SCORE=90
@@ -370,26 +407,36 @@ read_verdict() {
 # records "stop_reason": "max_time" on every run cut off by --max-time, and "completed" /
 # "failure_limit" on runs that stopped for a real reason. "complete" is not usable - it is
 # true even at the cap. RC-BOUNDED (critic finding 1) reorders the signals: a parseable
-# stop_reason in {completed, failure_limit} is authoritative and the pass is complete;
-# max_time is authoritative the other way; the wall clock is a refusal-only fallback for
-# runs with no parseable report, and a missing report never certifies completion. The tee'd
+# stop_reason in {completed, failure_limit} is the completeness evidence and the pass is
+# complete; max_time is the same evidence read the other way; the wall clock is a refusal-only
+# fallback for runs with no parseable report, and a missing report never certifies completion.
+# Read that as "what the report says", not "who wrote it": stop_reason is a claim the snapshot
+# makes about the run it describes, corroborated (never proven) against this invocation's access
+# log - see COMPLETION EVIDENCE above. The tee'd
 # uvicorn log carries no such marker (verified:
 # no time-limit string appears in any run log), so none is invented for it.
-# gate 11 (RC-GATE-HONEST, critic finding 2): a pass's report directory belongs to that
-# pass and to this invocation only. It is cleared at that pass's entry, and the gate plants
-# .pass-start afterwards. The classifier accepts a completion report only when its mtime is
-# strictly later than that marker, so neither a report left by an earlier run nor a
-# hand-written {"stop_reason":"completed"} planted before the run can certify a pass.
+# gate 11 (RC-GATE-HONEST, critic finding 2): a pass's report directory is cleared at that
+# pass's entry and the gate plants .pass-start afterwards. The classifier accepts a completion
+# report only when its mtime is strictly later than that marker, so neither a report left by an
+# earlier run nor a hand-written {"stop_reason":"completed"} planted before the run can certify
+# a pass. RC-GATE-HONEST3 states the limit plainly: this is a FRESHNESS filter, not authorship
+# proof. A file written after the marker by anyone with write access to this directory passes
+# the filter; what decides such a report is the corroboration rule below, and even that can only
+# test consistency, never origin.
 reset_report_dir() {
   local sub="$1"
   local dir="$ST_REPORT/$sub"
   rm -rf "$dir"
   mkdir -p "$dir"
   printf '%s\n' "$(date +%s)" > "$dir/.pass-start"
-  echo "evidence: cleared $dir and planted .pass-start (only a report this invocation writes after this marker can certify pass $sub)"
+  echo "evidence: cleared $dir and planted .pass-start (freshness filter for pass $sub: a report not written after this marker is refused outright; a report written after it is treated as corroboration material only, never as proof of origin)"
 }
 
-# RC-GATE-HONEST2 snapshot_report
+# RC-GATE-HONEST2 snapshot_report. RC-GATE-HONEST3 notes the property this snapshot relies on
+# and the limit it exposes: the copy's own mtime is later than its source's, so the plant
+# detector below compares later-writings against the snapshot, not against the original file -
+# a plant written before the snapshot is snapshotted with it. That is why the snapshot alone is
+# never treated as evidence of origin; only the statistics inside it are checked.
 snapshot_report() {
   local sub="$1" newest lock
   newest="$(ls -1t "$ST_REPORT/$sub"/*.json 2>/dev/null | head -1)"
@@ -407,52 +454,190 @@ snapshot_report() {
   fi
 }
 
-# RC-GATE-HONEST2: compare a report snapshot's own statistics against the independently
-# collected uvicorn access-log counts. Fail closed: no stats / no agreement => uncorroborated.
-corroborate_completion() {
-  local name="$1" report="$2" uviolog="$3" rep_cases log_responses detail
-  rep_cases="$(python3 - "$report" 2>/dev/null <<'PYEOF'
-import json,sys
+# RC-GATE-HONEST3: two helpers, one job each - report_statistics extracts the statistic block a
+# report claims, corroborate_completion decides whether that block is corroborated by this
+# invocation's independently collected uvicorn access log. Fail closed: a missing statistic, an
+# internal inconsistency, a missed absolute floor, or disagreement with the log => UNCORROBORATED.
+#
+# WHAT IS CHECKED (in order)
+#   1. Multiple named statistics, all present and all plain integers: test_cases.generated,
+#      operations.total/selected/tested, test_cases.with_failures/unique_failures, the number of
+#      operations carrying valid-rate records, the cases summed over those records, len(failures),
+#      and a positive running_time. A report carrying a single number is refused outright: its
+#      statistics must corroborate one another before anything is compared with the log.
+#   2. Internal consistency: total >= selected >= tested >= 1; valid-rate operations >= 1 and no
+#      more than the tested operations; their case total >= one case per recorded operation and
+#      no more than the report's own generated total; with_failures >= unique_failures and the
+#      failures list at least as long as unique_failures.
+#   3. Absolute floors, neither one derived from the report: CORROBORATION_MIN_REPORT_CASES on
+#      the generated statistic and CORROBORATION_MIN_LOG on the response count this gate counted
+#      from the access log itself.
+#   4. Cross-source consistency, tolerance unchanged: log responses lie in
+#      [generated, generated*3+10].
+#
+# WHAT THIS CAN CERTIFY: consistency - the snapshot's numbers hang together and agree with the
+# traffic this invocation's access log recorded, and the snapshot was written inside this pass's
+# window. WHAT IT CANNOT CERTIFY: provenance - the report is a file in this same user's
+# filesystem and the log count is readable by that user, so a writer willing to compose a full,
+# internally consistent report copying that count satisfies every rule above. Nothing here proves
+# who wrote the file, and no message below claims origin. Making fabrication more expensive is a
+# side effect, not the deliverable.
+report_statistics() {
+  # One parameter: a report path. stdout is either
+  #   STATS <generated> <ops_total> <ops_selected> <ops_tested> <valid_ops> <valid_cases>
+  #         <with_failures> <unique_failures> <failures_len>
+  # or MISSING <name>[ <name>...] when a required statistic is absent or is not a plain integer.
+  # Extraction only: the rules are applied by the caller, in shell, where they are readable.
+  python3 - "$1" 2>/dev/null <<'PYEOF'
+import json
+import sys
+
+REQUIRED = (
+    ("generated", ("test_cases", "generated")),
+    ("operations_total", ("operations", "total")),
+    ("operations_selected", ("operations", "selected")),
+    ("operations_tested", ("operations", "tested")),
+    ("with_failures", ("test_cases", "with_failures")),
+    ("unique_failures", ("test_cases", "unique_failures")),
+)
+
+def plain_int(document, path):
+    node = document
+    for key in path:
+        if not isinstance(node, dict) or key not in node:
+            return None
+        node = node[key]
+    if isinstance(node, bool) or not isinstance(node, int):
+        return None
+    return node
+
 try:
-    d=json.load(open(sys.argv[1]))
+    document = json.load(open(sys.argv[1]))
 except Exception:
-    print(0); raise SystemExit
-best=0
-def walk(o):
-    global best
-    if isinstance(o,dict):
-        for k,v in o.items():
-            if isinstance(v,bool):
-                pass
-            elif isinstance(v,int) and k.lower() in ("passed","generated","cases","interactions","examples"):
-                if v>best: best=v
-            else:
-                walk(v)
-    elif isinstance(o,list):
-        for x in o: walk(x)
-walk(d)
-print(best)
+    print("MISSING unreadable_json")
+    raise SystemExit
+
+missing = []
+stats = {}
+for label, path in REQUIRED:
+    value = plain_int(document, path)
+    if value is None:
+        missing.append(label)
+    stats[label] = value
+
+rates = document.get("valid_rates")
+if not isinstance(rates, dict) or not rates:
+    missing.append("valid_rates")
+    valid_ops, valid_cases = 0, 0
+else:
+    valid_ops = len(rates)
+    valid_cases = 0
+    for entry in rates.values():
+        for phase in (entry.values() if isinstance(entry, dict) else ()):
+            if isinstance(phase, dict):
+                for key in ("accepted", "unreachable", "conflicts", "rejected"):
+                    count = phase.get(key)
+                    if isinstance(count, int) and not isinstance(count, bool):
+                        valid_cases += count
+
+failures = document.get("failures")
+if not isinstance(failures, list):
+    missing.append("failures")
+    failures_len = 0
+else:
+    failures_len = len(failures)
+
+elapsed = document.get("running_time")
+if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or elapsed <= 0:
+    missing.append("running_time")
+
+if missing:
+    print("MISSING " + " ".join(missing))
+else:
+    fields = (stats["generated"], stats["operations_total"], stats["operations_selected"],
+              stats["operations_tested"], valid_ops, valid_cases, stats["with_failures"],
+              stats["unique_failures"], failures_len)
+    print("STATS " + " ".join(str(field) for field in fields))
 PYEOF
-)"
+}
+
+corroborate_completion() {
+  # Three parameters: pass label, snapshot path, that pass's uvicorn access log. Writes
+  # $SCRATCH/corroboration<name>.status (corroborated|uncorroborated) plus the detail line,
+  # echoes the verdict, and returns 0 only when corroborated.
+  local name="$1" report="$2" uviolog="$3" stats log_responses detail reason
+  local generated ops_total ops_selected ops_tested valid_ops valid_cases with_failures unique_failures failures_len value
+  stats="$(report_statistics "$report")"
   log_responses="$(grep -cE 'HTTP/1\.1" [0-9]{3}' "$uviolog" 2>/dev/null)"
   log_responses="${log_responses:-0}"
-  case "$rep_cases" in ''|*[!0-9]*) rep_cases=0 ;; esac
   case "$log_responses" in ''|*[!0-9]*) log_responses=0 ;; esac
-  detail="report passed/cases=$rep_cases vs independently collected uvicorn responses=$log_responses (tolerance: log in [report, report*3+10])"
-  if [ "$rep_cases" -lt 1 ]; then
-    echo "corroboration: UNCORROBORATED - $detail - report carries no parseable case statistics, so its completion claim cannot be checked against the access log"
-    printf 'uncorroborated\n' > "$SCRATCH/corroboration$name.status"
-    printf '%s\n' "$detail" > "$SCRATCH/corroboration-detail$name.txt"
+  detail="independently collected uvicorn responses=$log_responses (floors: generated>=${CORROBORATION_MIN_REPORT_CASES}, log>=${CORROBORATION_MIN_LOG})"
+
+  case "$stats" in
+    MISSING*)
+      record_uncorroborated "$name" "$detail" "report snapshot $report does not carry the statistic block a genuine run produces (absent or not a plain integer: ${stats#MISSING }) - there is nothing inside the report to cross-check against the independently collected uvicorn access log"
+      return 1 ;;
+    STATS*)
+      set -- $stats
+      if [ "$#" -ne 10 ]; then
+        record_uncorroborated "$name" "$detail" "statistic extractor returned an incomplete record for $report ($# fields, expected 10) - corroboration cannot proceed"
+        return 1
+      fi
+      generated="$2"; ops_total="$3"; ops_selected="$4"; ops_tested="$5"; valid_ops="$6"
+      valid_cases="$7"; with_failures="$8"; unique_failures="$9"; failures_len="${10}"
+      for value in "$generated" "$ops_total" "$ops_selected" "$ops_tested" "$valid_ops" \
+                   "$valid_cases" "$with_failures" "$unique_failures" "$failures_len"; do
+        case "$value" in ''|*[!0-9]*)
+          record_uncorroborated "$name" "$detail" "statistic extractor returned a non-integer field ('$value') for $report - corroboration cannot proceed"
+          return 1 ;;
+        esac
+      done
+      detail="report statistics (generated=$generated ops tested/selected/total=$ops_tested/$ops_selected/$ops_total valid-rate ops/cases=$valid_ops/$valid_cases with/unique failures=$with_failures/$unique_failures failures listed=$failures_len) vs $detail (tolerance: log in [generated, generated*3+10])"
+      ;;
+    *)
+      record_uncorroborated "$name" "$detail" "statistic extractor produced no verdict for $report - corroboration fails closed"
+      return 1 ;;
+  esac
+
+  reason=""
+  if [ "$generated" -lt "$CORROBORATION_MIN_REPORT_CASES" ]; then
+    reason="$reason generated(${generated}<${CORROBORATION_MIN_REPORT_CASES})"
+  fi
+  if [ "$ops_tested" -lt 1 ] || [ "$ops_selected" -lt "$ops_tested" ] || [ "$ops_total" -lt "$ops_selected" ]; then
+    reason="$reason operations(total>=selected>=tested>=1 violated at ${ops_total}/${ops_selected}/${ops_tested})"
+  fi
+  if [ "$valid_ops" -lt 1 ] || [ "$valid_ops" -gt "$ops_tested" ]; then
+    reason="$reason valid-rate operations(${valid_ops} outside 1..${ops_tested})"
+  fi
+  if [ "$valid_cases" -lt "$valid_ops" ] || [ "$valid_cases" -gt "$generated" ]; then
+    reason="$reason valid-rate cases(${valid_cases} outside ${valid_ops}..${generated})"
+  fi
+  if [ "$with_failures" -lt "$unique_failures" ] || [ "$failures_len" -lt "$unique_failures" ]; then
+    reason="$reason failure counts(with_failures<unique_failures or ${failures_len} listed < ${unique_failures})"
+  fi
+  if [ -n "$reason" ]; then
+    record_uncorroborated "$name" "$detail" "the report's own statistics are mutually inconsistent (${reason# }) - a report that contradicts itself, or one that carries a single number where a genuine run carries many, cannot corroborate anything"
     return 1
   fi
-  if [ "$log_responses" -lt "$rep_cases" ] || [ "$log_responses" -gt $(( rep_cases * 3 + 10 )) ]; then
-    echo "corroboration: UNCORROBORATED - $detail - the report's statistics do not agree with the independently collected uvicorn access log beyond the documented tolerance"
-    printf 'uncorroborated\n' > "$SCRATCH/corroboration$name.status"
-    printf '%s\n' "$detail" > "$SCRATCH/corroboration-detail$name.txt"
+  if [ "$log_responses" -lt "$CORROBORATION_MIN_LOG" ]; then
+    record_uncorroborated "$name" "$detail" "this pass's access log holds ${log_responses} response(s), below the absolute floor of ${CORROBORATION_MIN_LOG} - a pass that served almost no traffic certifies nothing, whatever its report claims"
     return 1
   fi
-  echo "corroboration: CORROBORATED - $detail - the report's own statistics agree with the independently collected uvicorn access log within tolerance"
+  if [ "$log_responses" -lt "$generated" ] || [ "$log_responses" -gt $(( generated * 3 + 10 )) ]; then
+    record_uncorroborated "$name" "$detail" "the report's statistics do not agree with the independently collected uvicorn access log beyond the documented tolerance"
+    return 1
+  fi
+  echo "corroboration: CORROBORATED - $detail - the report's statistics are mutually consistent and consistent with the access log this invocation collected; this says NOTHING about who wrote the report (see COMPLETION EVIDENCE in the header)"
   printf 'corroborated\n' > "$SCRATCH/corroboration$name.status"
+  printf '%s\n' "$detail" > "$SCRATCH/corroboration-detail$name.txt"
+}
+
+record_uncorroborated() {
+  # Three parameters: pass label, detail line, human reason. One job - record a refusal so the
+  # classifier and the summary read the same state the echo printed.
+  local name="$1" detail="$2" why="$3"
+  echo "corroboration: UNCORROBORATED - $detail - $why"
+  printf 'uncorroborated\n' > "$SCRATCH/corroboration$name.status"
   printf '%s\n' "$detail" > "$SCRATCH/corroboration-detail$name.txt"
 }
 
@@ -463,13 +648,21 @@ classify_contract_pass() {
   live="$(cat "$SCRATCH/liveness-post$name.status" 2>/dev/null)"
   msg="$(cat "$SCRATCH/liveness-post$name.txt" 2>/dev/null)"
   evidence="$(grep -E "$BLOCKED_SIG" "$log" 2>/dev/null | head -8)"
-  # This pass's own report - and only a report THIS invocation produced (RC-GATE-HONEST,
-  # critic finding 2). reset_report_dir cleared $ST_REPORT/$sub at this pass's entry and planted
-  # .pass-start; a candidate report is evidence only if its mtime is strictly later than that
-  # marker. A stale report from an earlier run, or a hand-written completed report planted before
-  # the run, is refused outright: it certifies nothing, and the wall clock may then only REFUSE a
-  # pass (never certify one).
+  # Snapshot selection (RC-GATE-HONEST, critic finding 2; limits stated by RC-GATE-HONEST3).
+  # reset_report_dir cleared $ST_REPORT/$sub at this pass's entry and planted .pass-start; a
+  # candidate snapshot is evidence only if its mtime is strictly later than that marker, and no
+  # other json may have been written after the snapshot. That refuses a stale report from an
+  # earlier run and a report planted after the pass. It is a WINDOW filter, not provenance: mtime
+  # on a same-user filesystem is not authority, so nothing in this function can show who wrote a
+  # file that lands inside the window. What decides such a report is corroboration below, and
+  # corroboration tests consistency only. Either way the wall clock may only REFUSE a pass, never
+  # certify one.
+  # The previous corroboration record is cleared first: corroborated|uncorroborated are written
+  # only when a snapshot was actually compared with the access log, so a pass whose evidence was
+  # refused (or truncated) before that comparison can never be summarised with a stale value.
   case "$name" in A) sub="strict" ;; *) sub="bookings" ;; esac
+  printf 'not-assessed\n' > "$SCRATCH/corroboration$name.status"
+  printf 'not assessed: no snapshot accepted for this pass yet\n' > "$SCRATCH/corroboration-detail$name.txt"
   report="$(ls -1t "$ST_REPORT/$sub"/.locked-*.json 2>/dev/null | head -1)"
   stop_reason=""; running_time=""; fresh=""
   if [ -n "$report" ]; then
@@ -484,7 +677,7 @@ classify_contract_pass() {
         fresh="yes"
       else
         fresh="no"
-        echo "pass $name: evidence refused - snapshot $report (mtime ${report_mtime:-unknown}) is not strictly newer than this pass's .pass-start marker (${marker_mtime:-marker absent}): this invocation did not produce it, so it cannot certify completion"
+        echo "pass $name: evidence refused - snapshot $report (mtime ${report_mtime:-unknown}) is not strictly newer than this pass's .pass-start marker (${marker_mtime:-marker absent}): it was not written inside this pass's window, so it is not accepted as evidence for this pass (a freshness refusal, not a statement about who wrote it)"
       fi
     fi
   else
@@ -503,11 +696,11 @@ classify_contract_pass() {
   evidence_kind=""
   clock_only=0
   case "$stop_reason" in
-    completed|failure_limit) evidence_kind="authoritative: report stop_reason=$stop_reason (produced by this invocation)" ;;
-    max_time) truncated=1; evidence_kind="authoritative: report stop_reason=max_time" ;;
+    completed|failure_limit) evidence_kind="report snapshot stop_reason=$stop_reason (what the report claims about its own run; corroborated against this invocation's access log, and corroboration never proves origin)" ;;
+    max_time) truncated=1; evidence_kind="report snapshot stop_reason=max_time (the report states this run was cut off by --max-time)" ;;
     *) clock_only=1
        if [ -n "$report" ]; then
-         evidence_kind="no report from this invocation (candidate refused) - wall-clock fallback (refusal only)"
+         evidence_kind="no accepted report for this pass (candidate refused) - wall-clock fallback (refusal only)"
        else
          evidence_kind="no parseable report - wall-clock fallback (refusal only)"
        fi
@@ -526,15 +719,17 @@ classify_contract_pass() {
     else
       echo "pass $name: completeness evidence: $evidence_kind, running_time=${running_time:-?}s, wall ${elapsed}s < ${CONTRACT_BUDGET}s budget (from $report)"
     fi
-    # RC-GATE-HONEST2: completion requires an authoritative report AND corroboration.
+    # RC-GATE-HONEST3: completion requires an accepted, internally consistent report whose
+    # statistics are corroborated by this invocation's access log, AND the coverage floor met.
+    # Corroboration is consistency only - it is not, and is never printed as, a provenance claim.
     if [ "$fresh" != "yes" ] || [ "$clock_only" -eq 1 ]; then
-      echo "pass $name: FAIL (incomplete: no authoritative, corroborated report from this invocation (fresh=${fresh:-no}, stop_reason=${stop_reason:-unknown}); a pass with no captured evidence certifies nothing)"
+      echo "pass $name: FAIL (incomplete: no accepted, corroborated report for this pass (fresh=${fresh:-no}, stop_reason=${stop_reason:-unknown}); a pass with no usable completion evidence certifies nothing)"
       printf 'fail\n' > "$SCRATCH/pass$name.status"
     else
       corroborate_completion "$name" "$report" "$log"
       corroboration="$(cat "$SCRATCH/corroboration$name.status" 2>/dev/null)"
       if [ "$corroboration" != "corroborated" ]; then
-        echo "pass $name: FAIL (incomplete: completion evidence not corroborated - $(cat "$SCRATCH/corroboration-detail$name.txt" 2>/dev/null); a report whose statistics disagree with the independently collected uvicorn access log cannot certify completion)"
+        echo "pass $name: FAIL (incomplete: completion evidence not corroborated - $(cat "$SCRATCH/corroboration-detail$name.txt" 2>/dev/null); a report that contradicts itself, or whose statistics disagree with the independently collected uvicorn access log, cannot support a completion claim)"
         printf 'fail\n' > "$SCRATCH/pass$name.status"
       else
         coverage="$(cat "$SCRATCH/coverage$name.status" 2>/dev/null)"
@@ -542,7 +737,7 @@ classify_contract_pass() {
           echo "pass $name: FAIL (incomplete: coverage floor ${coverage:-UNRECORDED} - $(cat "$SCRATCH/coverage-detail$name.txt" 2>/dev/null); a pass that completed but never answered the status codes this app documents at this operation certifies nothing about the contract. This is NOT a verdict that the contract was violated: it is the missing-payload gap, and this gate stays red on pass B until the payload-seeding unit supplies valid POST /bookings data)"
           printf 'fail\n' > "$SCRATCH/pass$name.status"
         else
-          echo "pass $name: exit $rc, post-pass liveness up, declared coverage floor met, completion evidence corroborated -> ok"
+          echo "pass $name: exit $rc, post-pass liveness up, declared coverage floor met, report statistics corroborated by this invocation's access log (consistency only - the gate makes no claim about who wrote the report) -> ok"
           printf 'ok\n' > "$SCRATCH/pass$name.status"
         fi
       fi
@@ -992,7 +1187,7 @@ PY
       PASS_STATUS_B="$(read_verdict B)"
       if [ "$PASS_STATUS_A" = "blocked" ] || [ "$PASS_STATUS_B" = "blocked" ]; then CONTRACT_BLOCKED=1; fi
       if [ "$PASS_STATUS_A" = "fail" ] || [ "$PASS_STATUS_B" = "fail" ]; then OVERALL=1; fi
-      R_CONTRACT="pass A exit ${RC_A:--} ($PASS_STATUS_A), pass B exit ${RC_B:--} ($PASS_STATUS_B) (POST /reset excluded: destroys state; POST /bookings: full conformance, 429 documented); liveness preA=${LIVENESS_PRE_A:--} postA=${LIVENESS_POST_A:--} preB=${LIVENESS_PRE_B:--} postB=${LIVENESS_POST_B:--}; completeness A=${ELAPSED_A:--}s B=${ELAPSED_B:--}s vs budget ${CONTRACT_BUDGET}s (evidence first: authoritative stop_reason from each pass's own report; wall clock is a refusal-only fallback when no parseable report exists); database $RC_DB (per-invocation, dropped at cleanup); logs $SCRATCH/uvicorn-passA.log and $SCRATCH/uvicorn-passB.log; declared coverage floors (see the top of this script): pass A [${FLOOR_A_CODES}] tuples>=${FLOOR_A_TUPLES} -> $(cat "$SCRATCH/coverageA.status" 2>/dev/null || echo UNRECORDED); corroboration A=$(cat $SCRATCH/corroborationA.status 2>/dev/null || echo UNRECORDED), B=$(cat $SCRATCH/corroborationB.status 2>/dev/null || echo UNRECORDED); pass B [${FLOOR_B_CODES}] tuples>=${FLOOR_B_TUPLES} -> $(cat "$SCRATCH/coverageB.status" 2>/dev/null || echo UNRECORDED)"
+      R_CONTRACT="pass A exit ${RC_A:--} ($PASS_STATUS_A), pass B exit ${RC_B:--} ($PASS_STATUS_B) (POST /reset excluded: destroys state; POST /bookings: full conformance, 429 documented); liveness preA=${LIVENESS_PRE_A:--} postA=${LIVENESS_POST_A:--} preB=${LIVENESS_PRE_B:--} postB=${LIVENESS_POST_B:--}; completeness A=${ELAPSED_A:--}s B=${ELAPSED_B:--}s vs budget ${CONTRACT_BUDGET}s (evidence first: the snapshot's stop_reason and statistics, corroborated against this invocation's access log; wall clock is a refusal-only fallback when no parseable report exists; the gate claims consistency, never origin); database $RC_DB (per-invocation, dropped at cleanup); logs $SCRATCH/uvicorn-passA.log and $SCRATCH/uvicorn-passB.log; declared coverage floors (see the top of this script): pass A [${FLOOR_A_CODES}] tuples>=${FLOOR_A_TUPLES} -> $(cat "$SCRATCH/coverageA.status" 2>/dev/null || echo UNRECORDED); corroboration A=$(cat $SCRATCH/corroborationA.status 2>/dev/null || echo UNRECORDED), B=$(cat $SCRATCH/corroborationB.status 2>/dev/null || echo UNRECORDED); pass B [${FLOOR_B_CODES}] tuples>=${FLOOR_B_TUPLES} -> $(cat "$SCRATCH/coverageB.status" 2>/dev/null || echo UNRECORDED)"
       if [ "$CONTRACT_BLOCKED" -eq 1 ]; then
         R_CONTRACT="BLOCKED - infrastructure failure during the contract phase (evidence printed above); re-run required, a BLOCKED is not a pass: $R_CONTRACT"
       fi
